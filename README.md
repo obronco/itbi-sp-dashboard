@@ -39,6 +39,77 @@ python -m http.server 8080
 # open http://localhost:8080
 ```
 
+## Interface MCP para agentes
+
+O cliente MCP inicia um servidor local por `stdio`. As consultas usam os mesmos arquivos anuais do Explorer e o mapa de distritos do GeoSampa. Cada resposta informa a fonte, a edição dos dados e até quando há pagamentos publicados.
+
+### Conectar um agente
+
+Com Python 3.11 ou superior, execute na raiz do repositório:
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements-mcp.txt
+.venv/bin/python scripts/download_explorer.py
+```
+
+O último comando baixa o histórico publicado em `parquet/`. Se você já gerou essa pasta pelo pipeline, use-a diretamente. Para atualizar os dados, execute `scripts/download_explorer.py` com uma nova pasta de destino e informe `--data-dir /caminho/da/nova/pasta` nos argumentos do servidor ao reiniciar o cliente.
+
+Em clientes que aceitam `mcpServers`, substitua os dois caminhos absolutos pelos da sua cópia do projeto.
+
+```json
+{
+  "mcpServers": {
+    "itbi-sp": {
+      "command": "/caminho/itbi-sp-dashboard/.venv/bin/python",
+      "args": ["/caminho/itbi-sp-dashboard/scripts/itbi_mcp.py"]
+    }
+  }
+}
+```
+
+### Perguntas que o agente pode responder
+
+| Pergunta | Ferramenta e recorte |
+| --- | --- |
+| Até que mês a base cobre pagamentos? Quais segmentos estão disponíveis? | `descrever_base` informa a cobertura, os distritos e os códigos de segmento. |
+| Quantas compras e vendas tiveram ITBI pago por distrito em 2025? | `resumir_transacoes` com `agrupar_por="distrito"`, referência `pagamento`, meses de `2025-01` a `2025-12` e `somente_compra_venda=true`. |
+| Qual foi a mediana do m² nas vendas integrais de apartamentos em Pinheiros em 2025? | `resumir_transacoes` com referência `transacao`, o mesmo intervalo, distrito `Pinheiros`, segmento `apt_condominio` e `somente_mercado=true`. O resultado inclui quantas DTIs têm preço por m² válido. |
+| Quais foram as últimas transações na Rua Direita, no distrito da Sé? | `listar_transacoes` com `logradouro="Direita"` e `distrito="Sé"`. O campo `limite` aceita de 1 a 100 registros, e `ha_mais` indica se há outros. |
+
+### Quanto vale meu apartamento e quais foram as últimas vendas no prédio?
+
+Em clientes com suporte a prompts MCP, selecione `meu_apartamento` e informe o logradouro cadastral e o número do prédio. O agente recebe até cinco compras e vendas de apartamentos no endereço, ordenadas pela data da transação, com a metragem do IPTU e o valor declarado na ocasião.
+
+Se você também informar `area_iptu_m2` (a área construída no IPTU), o agente recebe uma referência de preço baseada em apartamentos do prédio com metragem até 10% maior ou menor. A consulta usa compras e vendas integrais com preço por m² válido nos 24 meses até o último mês de pagamento publicado. Com pelo menos cinco preços válidos, multiplica a área informada pelos percentis 25, 50 e 75 do preço por m². A referência usa reais do mês-base do IPCA quando o índice está disponível. O histórico continua disponível mesmo quando há poucos comparáveis ou quando o morador só conhece a área privativa.
+
+### Comparar um prédio com o entorno
+
+Para resumir compras e vendas integrais de apartamentos de 60 a 90 m² em um prédio, passe estes argumentos a `resumir_transacoes`. A seleção de mercado usa a área do IPTU e exige preço por m² válido.
+
+```json
+{
+  "filtros": {
+    "predio": {"logradouro": "R VINTE E CINCO DE JANEIRO", "numero": 102},
+    "segmento": "apt_condominio", "somente_mercado": true,
+    "area_min_m2": 60, "area_max_m2": 90,
+    "de": "2024-10", "ate": "2026-09"
+  }
+}
+```
+
+Na segunda chamada, substitua `predio` por `centro` com o mesmo endereço e acrescente `"raio_m": 500`. O raio inclui a quadra do prédio e mede distâncias entre centroides. Se a rua ou o CEP do centro identificar várias ruas ou quadras, o servidor devolve alternativas. Escolha uma delas com `centro.quadra` e repita a consulta. Um CEP diretamente em `filtros.cep` restringe os negócios àquele CEP. Em `centro.cep`, ele localiza a origem da busca por raio.
+
+Use os mesmos filtros em `listar_transacoes` para conferir as vendas. Enquanto `ha_mais` for verdadeiro, envie `proximo_deslocamento` como `deslocamento` na página seguinte e mantenha os filtros e a edição da base.
+
+### Comparar distritos e períodos
+
+Para obter a série trimestral de apartamentos por distrito, use `agrupar_por="trimestre"` e `segunda_dimensao="distrito"`. Para obter a referência municipal, repita a chamada apenas com `agrupar_por="trimestre"` e sem filtro geográfico. Cada linha contém a contagem, a soma dos valores, a mediana e os percentis 25 e 75 em reais e em reais por m². As contagens de valores e preços por m² válidos identificam a amostra de cada medida. A dimensão `faixa_area` permite comparar imóveis por metragem usando os intervalos publicados por `descrever_base`.
+
+Os valores são nominais por padrão. Com `filtros.moeda="ipca"`, o servidor aplica o fator do mês da transação antes de calcular as estatísticas, mesmo quando o agrupamento usa a data de pagamento. A resposta informa o mês-base. Registros sem fator contam no número de DTIs e têm valor corrigido nulo. A listagem também conserva o valor nominal declarado.
+
+O período é inclusivo e usa a data da transação por padrão. Sem filtros, o servidor consulta todas as DTIs processadas nos anos do manifesto local. Os resultados incluem negócios atípicos. O preço por m² usa a área construída do IPTU ou a área do terreno para terrenos. Como o pagamento pode ocorrer meses depois da transação, a contagem de negócios recentes pode crescer nas próximas edições.
+
 ## GitHub Pages setup (one-time)
 
 1. Push this repository to GitHub.

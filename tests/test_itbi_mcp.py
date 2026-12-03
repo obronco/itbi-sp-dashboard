@@ -1,0 +1,122 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import duckdb
+from mcp.client import Client
+
+from scripts.itbi_mcp import criar_servidor
+
+
+class ConsultasITBI(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.pasta = Path(temp.name)
+        arquivo = self.pasta / "itbi_2025.parquet"
+        with duckdb.connect() as db:
+            db.execute("""
+                COPY (SELECT * FROM (VALUES
+                    ('00100200001', DATE '2024-12-31', 100000, 2000, true, true),
+                    ('00100100002', DATE '2025-01-02', 200000, NULL, true, false),
+                    (NULL, NULL, 150000, NULL, false, false)
+                ) t(sql, data_transacao, valor_transacao, preco_m2, is_compra_venda, mercado_ok)
+                CROSS JOIN (SELECT '2025-01' AS ano_mes_pag, 'apt_condominio' AS segmento,
+                    '01000000' AS cep, 'R SÉ' AS logradouro, 10 AS numero, NULL AS complemento,
+                    50 AS area_m2, 'Exemplo' AS natureza)) TO ? (FORMAT PARQUET)
+            """, [str(arquivo)])
+        (self.pasta / "ipca.json").write_text(json.dumps({
+            "base": "2025-01", "factors": {"2024-12": 2.0, "2025-01": 1.0},
+        }))
+        (self.pasta / "manifest.json").write_text(json.dumps({
+            "ipca": {"base": "2025-01"}, "generated": "2025-02-10", "max_data_transacao": "2025-01-02", "max_ano_mes_pag": "2025-01",
+            "years": [{"year": 2025, "file": arquivo.name, "rows": 3, "bytes": arquivo.stat().st_size}],
+        }))
+        self.server = criar_servidor(self.pasta)
+
+    async def test_transacao_antes_do_ano_de_pagamento(self):
+        async with Client(self.server) as c:
+            args = {"filtros": {"de": "2024-12", "ate": "2024-12", "distrito": "Sé",
+                                "logradouro": "se", "somente_mercado": True}}
+            res = await c.call_tool("resumir_transacoes", args)
+            self.assertEqual(res.structured_content["resultados"][0], {
+                "transacoes_com_valor": 1, "p25_valor_brl": 100000, "p75_valor_brl": 100000,
+                "p25_brl_m2": 2000, "p75_brl_m2": 2000, "amostra_m2_pequena": True, "periodo_recente": True,
+                "transacoes": 1, "valor_total_brl": 100000, "valor_mediano_brl": 100000,
+                "transacoes_com_preco_m2": 1, "mediana_brl_m2": 2000,
+            })
+            args["filtros"]["referencia"] = "pagamento"
+            vazio = await c.call_tool("resumir_transacoes", args)
+            self.assertEqual(vazio.structured_content["resultados"][0]["transacoes"], 0)
+            self.assertIsNone(vazio.structured_content["resultados"][0]["mediana_brl_m2"])
+
+    async def test_contagens_e_limites(self):
+        async with Client(self.server) as c:
+            args = {"agrupar_por": "mes", "filtros": {"referencia": "pagamento", "somente_compra_venda": True}}
+            res = await c.call_tool("resumir_transacoes", args)
+            self.assertEqual(res.structured_content["resultados"], [{
+                "transacoes_com_valor": 2, "p25_valor_brl": 125000, "p75_valor_brl": 175000,
+                "p25_brl_m2": 2000, "p75_brl_m2": 2000, "amostra_m2_pequena": True, "periodo_recente": True,
+                "grupo": "2025-01", "transacoes": 2, "transacoes_com_preco_m2": 1,
+                "valor_total_brl": 300000, "valor_mediano_brl": 150000, "mediana_brl_m2": 2000,
+            }])
+            res = await c.call_tool("listar_transacoes", {"limite": 1})
+            self.assertTrue(res.structured_content["ha_mais"])
+            self.assertEqual([r["data_transacao"] for r in res.structured_content["registros"]], ["2025-01-02"])
+            self.assertTrue((await c.call_tool("listar_transacoes", {"limite": 101})).is_error)
+            self.assertTrue((await c.call_tool("resumir_transacoes", {
+                "filtros": {"de": "2025-02", "ate": "2025-01"},
+            })).is_error)
+
+    async def test_ipca_cruzamento_e_paginas(self):
+        filtros = {"cep": "01000-000", "predio": {"logradouro": "R Se", "numero": 10},
+                   "moeda": "ipca", "referencia": "pagamento", "area_min_m2": 50, "area_max_m2": 50}
+        async with Client(self.server) as c:
+            res = await c.call_tool("resumir_transacoes", {
+                "filtros": filtros, "agrupar_por": "trimestre", "segunda_dimensao": "faixa_area",
+            })
+            linha, = res.structured_content["resultados"]
+            self.assertEqual((linha["grupo"], linha["grupo_2"]), ("2025-T1", "40–<60"))
+            self.assertEqual((linha["transacoes"], linha["transacoes_com_valor"]), (3, 2))
+            self.assertEqual((linha["valor_total_brl"], linha["mediana_brl_m2"]), (400000, 4000))
+            registros = []
+            inicio = 0
+            while inicio is not None:
+                page = (await c.call_tool("listar_transacoes", {
+                    "filtros": filtros, "limite": 1, "deslocamento": inicio,
+                })).structured_content
+                self.assertEqual(page["base_ipca"], "2025-01")
+                registros.extend(page["registros"])
+                inicio = page["proximo_deslocamento"]
+            self.assertEqual(len(registros), linha["transacoes"])
+            self.assertEqual([r["valor_brl"] for r in registros], [200000, 200000, None])
+
+    async def test_centro_independente_do_recorte(self):
+        filtros = {"centro": {"cep": "01000000"}, "raio_m": 1, "de": "2024-12", "ate": "2024-12"}
+        async with Client(self.server) as c:
+            for nome in ("listar_transacoes", "resumir_transacoes"):
+                res = (await c.call_tool(nome, {"filtros": filtros})).structured_content
+                self.assertEqual(res["status"], "centro_ambiguo")
+                self.assertEqual(len(res["alternativas"]), 2)
+            filtros["centro"] = {"quadra": "001002"}
+            res = (await c.call_tool("listar_transacoes", {"filtros": filtros})).structured_content
+            registro, = res["registros"]
+            self.assertEqual(registro["distancia_quadra_m"], 0)
+            filtros["centro"] = {"quadra": "000000"}
+            res = (await c.call_tool("resumir_transacoes", {"filtros": filtros})).structured_content
+            self.assertEqual(res["status"], "centro_ausente")
+
+    async def test_morador_com_poucos_comparaveis(self):
+        async with Client(self.server) as c:
+            args = {"logradouro": "R Sé", "numero": "10", "area_iptu_m2": "50"}
+            resposta = await c.get_prompt("meu_apartamento", args)
+            dados = json.loads(resposta.messages[0].content.text.splitlines()[-1])
+            self.assertEqual(len(dados["ultimas_vendas_nominais"]), 2)
+            self.assertEqual(dados["comparaveis"]["resultados"][0]["transacoes_com_preco_m2"], 1)
+            self.assertNotIn("referencia_brl", dados)
+
+    def test_particao_ausente(self):
+        (self.pasta / "itbi_2025.parquet").unlink()
+        with self.assertRaisesRegex(ValueError, "ausente"):
+            criar_servidor(self.pasta)
