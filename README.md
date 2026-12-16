@@ -68,6 +68,17 @@ Em clientes que aceitam `mcpServers`, substitua os dois caminhos absolutos pelos
 }
 ```
 
+### Servir por HTTP
+
+O mesmo servidor atende por MCP Streamable HTTP em `/mcp`, sem sessão: cada chamada é independente, então várias instâncias podem atender o mesmo cliente. `GET /health` informa a edição servida.
+
+```bash
+.venv/bin/python scripts/itbi_mcp.py --transport http              # http://127.0.0.1:8000/mcp
+.venv/bin/python scripts/itbi_mcp.py --transport http --host 0.0.0.0 --port 8080   # em contêiner
+```
+
+A porta padrão vem de `$PORT` quando definida. Em `127.0.0.1` o servidor só aceita cabeçalhos `Host` e `Origin` locais. Em outra interface essa verificação fica desligada, e o controle de acesso cabe ao proxy à frente.
+
 ### Perguntas que o agente pode responder
 
 | Pergunta | Ferramenta e recorte |

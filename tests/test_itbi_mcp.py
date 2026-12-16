@@ -1,7 +1,12 @@
+import asyncio
 import json
+import socket
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.request import urlopen
 
 import duckdb
 from mcp.client import Client
@@ -115,6 +120,36 @@ class ConsultasITBI(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(dados["ultimas_vendas_nominais"]), 2)
             self.assertEqual(dados["comparaveis"]["resultados"][0]["transacoes_com_preco_m2"], 1)
             self.assertNotIn("referencia_brl", dados)
+
+    async def test_transporte_http(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            porta = s.getsockname()[1]
+        script = Path(__file__).resolve().parents[1] / "scripts" / "itbi_mcp.py"
+        processo = subprocess.Popen([sys.executable, str(script), "--data-dir", str(self.pasta),
+                                     "--transport", "http", "--port", str(porta)],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.addCleanup(processo.stderr.close)
+        self.addCleanup(processo.wait, 10)
+        self.addCleanup(processo.terminate)
+        base = f"http://127.0.0.1:{porta}"
+        for _ in range(100):
+            if processo.poll() is not None:
+                self.fail(processo.stderr.read().decode())
+            try:
+                with urlopen(base + "/health", timeout=1) as r:
+                    saude = json.load(r)
+                break
+            except OSError:
+                await asyncio.sleep(0.1)
+        else:
+            self.fail("Servidor HTTP não respondeu.")
+        self.assertEqual(saude, {"status": "ok", "edicao": "2025-02-10", "ultimo_mes_pagamento": "2025-01"})
+        async with Client(base + "/mcp") as c:
+            res = await c.call_tool("resumir_transacoes", {"filtros": {"somente_compra_venda": True}})
+            self.assertEqual(res.structured_content["resultados"][0]["transacoes"], 2)
+            prompt = await c.get_prompt("meu_apartamento", {"logradouro": "R Sé", "numero": "10"})
+            self.assertIn("ultimas_vendas_nominais", prompt.messages[0].content.text)
 
     def test_particao_ausente(self):
         (self.pasta / "itbi_2025.parquet").unlink()

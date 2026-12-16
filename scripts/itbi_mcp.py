@@ -3,12 +3,15 @@
 import argparse
 import json
 import math
+import os
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal, get_args
 
 import duckdb
 from mcp.server import MCPServer
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -334,15 +337,33 @@ def criar_servidor(data_dir: Path):
             "Cite a fonte e o último mês de pagamento. Dados da consulta:\n" + json.dumps(dados, ensure_ascii=False)
         )
 
+    @servidor.custom_route("/health", methods=["GET"])
+    async def saude(_: Request) -> JSONResponse:
+        """Verificação de vida do transporte HTTP, com a edição servida."""
+        return JSONResponse({"status": "ok", "edicao": contexto["edicao"],
+                             "ultimo_mes_pagamento": contexto["ultimo_mes_pagamento"]})
+
     return servidor
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=ROOT / "parquet")
+    parser.add_argument("--transport", choices=["stdio", "http"], default="stdio",
+                        help="stdio para clientes locais; http serve MCP Streamable HTTP em /mcp.")
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="Interface HTTP. Use 0.0.0.0 em contêineres.")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8000)),
+                        help="Porta HTTP (padrão: $PORT ou 8000).")
     args = parser.parse_args()
     try:
         server = criar_servidor(args.data_dir)
     except (ValueError, KeyError, OSError) as exc:
         parser.exit(1, f"Base ITBI indisponível: {exc}\n")
-    server.run(transport="stdio")
+    if args.transport == "stdio":
+        server.run(transport="stdio")
+    else:
+        # Every tool is a pure query over the edition baked at startup, so requests need no session:
+        # any instance can answer any call, and plain JSON responses pass through proxies unchanged.
+        server.run(transport="streamable-http", host=args.host, port=args.port,
+                   stateless_http=True, json_response=True)
