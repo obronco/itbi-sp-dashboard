@@ -1,11 +1,14 @@
-// Front door of the public ITBI MCP server: rate-limits each client and forwards /mcp
-// to a small pool of containers running scripts/itbi_mcp.py over Streamable HTTP.
+// re.cernum.ia.br: the Explorer's static files are served as Worker assets without running
+// this code; /mcp and /health (run_worker_first) are rate-limited per client and forwarded to
+// a small pool of containers running scripts/itbi_mcp.py over Streamable HTTP.
 import { DurableObject } from "cloudflare:workers";
 
 const PORTA = 8080;
-// The server is stateless, so any instance can answer any request.
-const POOL = 2;
-const INATIVIDADE_MS = 10 * 60 * 1000;
+// The server is stateless, so any instance can answer any request. One basic instance
+// (1/4 vCPU, 1 GiB) answers typical queries in well under a second; raise POOL if traffic grows.
+const POOL = 1;
+// Billing runs while the container is awake: sleep soon after the last call.
+const INATIVIDADE_MS = 5 * 60 * 1000;
 
 export class ItbiContainer extends DurableObject<Env> {
   private pronto?: Promise<void>;
@@ -15,7 +18,7 @@ export class ItbiContainer extends DurableObject<Env> {
     if (!container) return new Response("Contêiner não configurado.", { status: 500 });
     if (!container.running) {
       this.pronto = undefined;
-      container.start({ image: container.images.base, instance: "standard-1", enableInternet: false });
+      container.start({ image: container.images.base, instance: "basic", enableInternet: false });
     }
     // Concurrent requests during a cold start share one readiness wait.
     this.pronto ??= aguardarSaude(container.getTcpPort(PORTA)).catch((erro) => {
@@ -24,7 +27,9 @@ export class ItbiContainer extends DurableObject<Env> {
     });
     await this.pronto;
     await container.setInactivityTimeout(INATIVIDADE_MS);
-    return container.getTcpPort(PORTA).fetch(request);
+    // The container port only speaks plain HTTP; the hop is already private to Cloudflare.
+    const { pathname, search } = new URL(request.url);
+    return container.getTcpPort(PORTA).fetch(new Request(`http://container${pathname}${search}`, request));
   }
 }
 
@@ -45,9 +50,7 @@ async function aguardarSaude(porta: Fetcher): Promise<void> {
 export default {
   async fetch(request, env): Promise<Response> {
     const { pathname } = new URL(request.url);
-    if (pathname !== "/mcp" && pathname !== "/health") {
-      return new Response("Servidor MCP do ITBI São Paulo. Conecte seu cliente a /mcp.\n", { status: 404 });
-    }
+    if (pathname !== "/mcp" && pathname !== "/health") return env.ASSETS.fetch(request);
     const cliente = request.headers.get("cf-connecting-ip") ?? "desconhecido";
     const { success } = await env.LIMITE.limit({ key: cliente });
     if (!success) {

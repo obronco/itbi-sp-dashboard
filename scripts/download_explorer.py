@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
-BASE = "https://obronco.github.io/itbi-sp-dashboard/parquet/"
+BASE = "https://re.cernum.ia.br/parquet/"
 ROOT = Path(__file__).resolve().parents[1]
 
 

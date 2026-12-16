@@ -10,11 +10,9 @@ on:
 
 permissions:
   contents: write # commits ref/ipca_index.json when IBGE publishes new months
-  pages: write
-  id-token: write
 
 concurrency:
-  group: pages
+  group: deploy
   cancel-in-progress: true
 
 jobs:
@@ -118,7 +116,7 @@ jobs:
       # files had a single itbi_sp_5y.parquet, which is split into years.
       - name: Assemble data (+ fallback to the live site)
         run: |
-          BASE="https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}"
+          BASE="https://re.cernum.ia.br"
           mkdir -p site/parquet
           cp history/itbi_*.parquet site/parquet/ 2>/dev/null || true
           cp parquet/itbi_*.parquet site/parquet/ 2>/dev/null || true
@@ -144,11 +142,6 @@ jobs:
           cp geo/quadras_geo.parquet site/geo/
           ls -lh site/
 
-      - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v4
-        with:
-          path: site
-
       # Pushes made with the workflow's token don't trigger another run
       - name: Commit refreshed IPCA index
         continue-on-error: true
@@ -161,13 +154,28 @@ jobs:
             git push
           fi
 
-  deploy:
-    needs: build
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
+      - name: Test MCP server
+        run: |
+          pip install -r requirements-mcp.txt
+          python -m unittest tests/test_itbi_mcp.py
+
+      # The MCP image (Dockerfile copies parquet/) serves the same edition as the site.
+      # parquet/ was already saved to the cache above, so replacing it here is safe.
+      - name: Stage edition for the MCP image
+        run: rm -rf parquet && cp -r site/parquet parquet
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      # Site (static assets) and MCP server (Worker + container) at https://re.cernum.ia.br
+      - name: Deploy to Cloudflare
+        working-directory: cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npm ci
+          npm run check
+          npx wrangler deploy

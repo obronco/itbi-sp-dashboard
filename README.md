@@ -5,13 +5,11 @@ Single-page dashboard of real-estate transactions in São Paulo with ITBI paymen
 - **Source**: [Prefeitura de São Paulo — Dados das Transações Imobiliárias (ITBI)](https://prefeitura.sp.gov.br/web/fazenda/w/acesso_a_informacao/31501)
 - **Lookback**: 2006 to today. The last 5 years load by default; older years load on demand (pick them in *Ano pagamento* or press *Carregar histórico*).
 - **Stack**: static HTML + DuckDB-WASM + Chart.js + MapLibre GL (basemap tiles from [OpenFreeMap](https://openfreemap.org/), no API key)
-- **Pipeline**: GitHub Actions downloads the yearly Excels, cleans them into one compact Parquet per year (`parquet/itbi_YYYY.parquet` + `manifest.json`), and deploys to GitHub Pages. The page draws the most recent year first and loads the others in the background.
+- **Pipeline**: GitHub Actions downloads the yearly Excels, cleans them into one compact Parquet per year (`parquet/itbi_YYYY.parquet` + `manifest.json`), and deploys the page with its data to Cloudflare at https://re.cernum.ia.br, together with the MCP server. The page draws the most recent year first and loads the others in the background.
 
 ## Live site
 
-After the first successful workflow run:
-
-`https://<your-user>.github.io/<repo-name>/`
+https://re.cernum.ia.br — the MCP server for agents is at https://re.cernum.ia.br/mcp.
 
 ## Local development
 
@@ -83,16 +81,9 @@ A porta padrão vem de `$PORT` quando definida. Em `127.0.0.1` o servidor só ac
 
 ### Servidor público na Cloudflare
 
-`cloudflare/` contém um Worker que limita cada IP a 60 requisições por minuto e repassa `/mcp` a dois contêineres (instância `standard-1`) criados pelo `Dockerfile` da raiz. A imagem embute a edição baixada em `parquet/`. O contêiner dorme após 10 minutos sem uso, e a primeira chamada seguinte espera o servidor responder em `/health`.
+O Worker em `cloudflare/` atende `re.cernum.ia.br`. Os arquivos do Explorer (`site/`) saem como assets estáticos, sem executar o Worker. Só `/mcp` e `/health` passam por ele: cada IP pode fazer 60 requisições por minuto, repassadas a um contêiner `basic` (1/4 vCPU, 1 GiB) criado pelo `Dockerfile` da raiz. A imagem embute a mesma edição publicada no site. O contêiner dorme após 5 minutos sem uso, e a primeira chamada seguinte espera o servidor responder em `/health`.
 
-O workflow `Deploy MCP server (Cloudflare)` roda após cada publicação do Explorer: testa o servidor, baixa a edição publicada e executa `wrangler deploy`. Ele exige o plano Workers Paid e os secrets `CLOUDFLARE_API_TOKEN` e `CLOUDFLARE_ACCOUNT_ID`. Sem eles, o deploy é pulado. Para publicar da sua máquina, com Docker em execução:
-
-```bash
-.venv/bin/python scripts/download_explorer.py   # se parquet/ ainda não existir
-cd cloudflare && npm ci && npx wrangler deploy
-```
-
-Depois, conecte o cliente a `https://itbi-sp-mcp.<sua-conta>.workers.dev/mcp`.
+Conecte o cliente a `https://re.cernum.ia.br/mcp`.
 
 ### Perguntas que o agente pode responder
 
@@ -136,12 +127,15 @@ Os valores são nominais por padrão. Com `filtros.moeda="ipca"`, o servidor apl
 
 O período é inclusivo e usa a data da transação por padrão. Sem filtros, o servidor consulta todas as DTIs processadas nos anos do manifesto local. Os resultados incluem negócios atípicos. O preço por m² usa a área construída do IPTU ou a área do terreno para terrenos. Como o pagamento pode ocorrer meses depois da transação, a contagem de negócios recentes pode crescer nas próximas edições.
 
-## GitHub Pages setup (one-time)
+## Deploy (Cloudflare)
 
-1. Push this repository to GitHub.
-2. **Settings → Pages → Build and deployment → Source**: *GitHub Actions*.
-3. Run the workflow once: **Actions → Update ITBI dashboard → Run workflow**.
-4. After ~10–20 minutes the site is live.
+The workflow builds `site/` (index.html, parquet/, geo/), tests the MCP server, copies `site/parquet` into `parquet/` for the container image and runs `wrangler deploy` in `cloudflare/`. It needs the Workers Paid plan (Containers), the `cernum.ia.br` zone in the same account, and the repository secrets `CLOUDFLARE_API_TOKEN` (Workers, Containers, Durable Objects, and Workers Routes/DNS on the zone) and `CLOUDFLARE_ACCOUNT_ID`.
+
+To deploy from your machine, with Docker running and a full edition in `site/` and `parquet/`:
+
+```bash
+cd cloudflare && npm ci && npx wrangler deploy
+```
 
 The workflow also runs automatically on the 5th of every month (shortly after the municipal monthly release).
 
