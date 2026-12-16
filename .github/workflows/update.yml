@@ -158,7 +158,7 @@ jobs:
       - name: Test MCP server
         run: |
           pip install -r requirements-mcp.txt
-          python -m unittest tests/test_itbi_mcp.py
+          python -m unittest tests/test_itbi_mcp.py tests/test_preprocess.py
 
       # The MCP image (Dockerfile copies parquet/) serves the same edition as the site.
       # parquet/ was already saved to the cache above, so replacing it here is safe.

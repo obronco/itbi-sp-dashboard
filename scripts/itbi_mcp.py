@@ -29,13 +29,16 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 ROOT = Path(__file__).resolve().parents[1]
 FONTE = "https://prefeitura.sp.gov.br/web/fazenda/w/acesso_a_informacao/31501"
 URL_PUBLICA = "https://re.cernum.ia.br"
-VERSAO_BANCO = 2
+VERSAO_BANCO = 3
 Mes = Annotated[str, StringConstraints(pattern=r"^[0-9]{4}-(0[1-9]|1[0-2])$")]
 Texto = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
 Grupo = Literal["total", "ano", "trimestre", "mes", "distrito", "segmento", "faixa_area"]
 Cep = Annotated[str, StringConstraints(pattern=r"^[0-9]{5}-?[0-9]{3}$")]
 Numero = Annotated[int, Field(ge=0)]
 Area = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+SqlIptu = Annotated[str, StringConstraints(pattern=r"^[0-9.\-]{9,16}$")]
+Unidade = Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^[0-9]{1,5}[A-Za-z]?$")]
+Bloco = Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^[0-9A-Za-z]{1,3}$")]
 CORTES_AREA = [40, 60, 90, 120, 200]
 # Same bands as scripts/preprocess_itbi.py AREA_BANDS (a test keeps them in sync): R$/m² and
 # mercado_ok only exist when the IPTU area falls in the band of the property's segment.
@@ -51,6 +54,13 @@ FAIXAS_AREA_SEGMENTO = {
 }
 PRECO_M2_FAIXA = (100, 150_000)
 ATIPICO_FATOR, ATIPICO_MIN_N = 3, 5
+# Declared value against the Prefeitura's valor venal de referência, on full transfers: the median
+# is ~1.15 and 99.9% fall within 0.03–10, so a factor of 10 either way is a slipped decimal place
+# or a missing zero far more often than a real price.
+ESCALA_FATOR = 10
+# Guide fields kept by preprocess_itbi.py since edition 3; older files lack them (NULL here).
+CAMPOS_GUIA = {"valor_venal": "BIGINT", "valor_financiado": "BIGINT", "fracao_ideal": "DOUBLE",
+               "uso": "INTEGER", "padrao": "INTEGER", "desc_uso": "VARCHAR", "desc_padrao": "VARCHAR"}
 
 
 @dataclass(frozen=True)
@@ -135,12 +145,81 @@ def variantes_logradouro(texto: str, sem_tipo: bool = False) -> list[list[list[s
     return [v for v in variantes if v]
 
 
+# Complemento → unit fields. Free text typed at the notary ("AP 132 E 3VGS", "APTO 1103 BL C",
+# "TORRE 02 APT 1414"); a heuristic read, kept next to the raw text. Measured on 2021–2026: unit
+# number in 99% of apartments, probable floor in 95%, bloco in 14%, parking spaces in 31%.
+TIPOS_UNIDADE = [
+    ("apartamento", r"APARTAMENTO|APART\w*|APTO|APT|AP|UNIDADE|UNID\w*|UND|UN|STUDIO|ST|COBERTURA|COB|"
+                    r"DUPLEX|FLAT|KITNET|KIT"),
+    ("sala", r"CONJUNTO|CONJ\w*|CJ|SALA|SL|ESCRITORIO|ESC"),
+    ("loja", r"LOJA|LJ"),
+    ("casa", r"CASA|CS|SOBRADO|SOB"),
+    ("vaga", r"VAGA|VG|BOX|BX|GARAGEM|GAR"),
+    ("deposito", r"DEPOSITO|DEP"),
+]
+_SEM_LETRA_ANTES, _SEM_LETRA_DEPOIS = r"(?<![A-Z0-9])", r"(?![A-Z0-9])"
+RE_UNIDADE = re.compile(_SEM_LETRA_ANTES + "(?:" + "|".join(f"(?P<{t}>{p})" for t, p in TIPOS_UNIDADE) + ")"
+                        r"\s*(?:N[O0]?\s*)?(?P<num>\d{1,5})(?P<letra>[A-Z])?(?![0-9])")
+RE_SO_NUMERO = re.compile(r"^(?P<num>\d{1,5})(?: ?(?P<letra>[A-Z]))?$")
+RE_BLOCO = re.compile(_SEM_LETRA_ANTES + r"(?:(?:BLOCO|BLOC|BLC|BL|TORRE|TOR|TR|EDIFICIO|EDIF|ED)(?: |(?=\d))"
+                      r"(?P<b>\d{1,3}|[A-Z]{1,2}\d?)|T ?(?P<t>\d{1,2}|[A-H]))" + _SEM_LETRA_DEPOIS)
+RE_ANDAR = re.compile(_SEM_LETRA_ANTES + r"(?:(?:ANDAR|AND|AN) ?(?P<a>\d{1,2})|(?P<b>\d{1,2}) ?(?:ANDAR|AND|O AND))"
+                      + _SEM_LETRA_DEPOIS)
+RE_VAGAS = re.compile(_SEM_LETRA_ANTES + r"(?:(?:E|C|COM) ?)?(?P<n>\d{1,2}) ?(?:VAGAS|VAGA|VGS|VG|V|GARAGENS|GAR)"
+                      + _SEM_LETRA_DEPOIS)
+RE_UMA_VAGA = re.compile(_SEM_LETRA_ANTES + r"(?:VAGAS?|VGS?|VAG|GARAGEM|GAR|BOX)" + _SEM_LETRA_DEPOIS)
+
+
+def andar_pelo_numero(numero: str) -> int | None:
+    """Andar provável pela numeração usual em São Paulo: 82 → 8, 163 → 16, 905 → 9, 1213 → 12."""
+    n = int(numero)
+    digitos = len(str(n))
+    if digitos == 2:
+        andar = n // 10
+    elif digitos == 3:
+        andar = n // 100 if (n // 10) % 10 == 0 or n // 10 > 45 else n // 10
+    elif digitos == 4:
+        andar = n // 100
+    else:
+        return None
+    return andar if andar <= 60 else None
+
+
+def ler_complemento(texto: str | None) -> dict[str, Any]:
+    """Tipo e número da unidade, bloco ou torre, vagas e andar provável lidos do complemento."""
+    lido = dict.fromkeys(["tipo_unidade", "unidade", "bloco", "vagas", "andar_provavel"])
+    if not texto:
+        return lido
+    t = unicodedata.normalize("NFKD", str(texto).upper()).encode("ascii", "ignore").decode()
+    t = re.sub(r"\s+", " ", re.sub(r"[^A-Z0-9]+", " ", t)).strip()
+    resto = t
+    if m := RE_UNIDADE.search(t) or RE_SO_NUMERO.match(t):
+        tipo = next((k for k, _ in TIPOS_UNIDADE if m.groupdict().get(k)), None)
+        lido.update(tipo_unidade=tipo, unidade=str(int(m["num"])) + (m["letra"] or ""))
+        if tipo in (None, "apartamento", "sala"):
+            lido["andar_provavel"] = andar_pelo_numero(m["num"])
+        resto = f"{t[:m.start()]} {t[m.end():]}"
+    if a := RE_ANDAR.search(resto):
+        lido["andar_provavel"] = int(a["a"] or a["b"])
+    if b := RE_BLOCO.search(resto):
+        lido["bloco"] = (b["b"] or b["t"]).lstrip("0") or "0"
+    # Parking that comes with the unit; a parking space sold on its own is tipo_unidade='vaga'.
+    if lido["unidade"] and lido["tipo_unidade"] in (None, "apartamento", "sala", "casa"):
+        if v := RE_VAGAS.search(resto):
+            lido["vagas"] = int(v["n"])
+        elif RE_UMA_VAGA.search(resto):
+            lido["vagas"] = 1
+    return lido
+
+
 Ordem = Literal["recentes", "antigas", "maior_valor", "menor_valor", "maior_brl_m2", "menor_brl_m2",
                 "maior_area", "menor_area", "mais_proximas"]
 Campo = Literal["data_transacao", "mes_pagamento", "sql", "logradouro", "numero", "complemento", "cep",
                 "distrito", "segmento", "natureza", "proporcao_pct", "tipo_financiamento", "valor_brl",
                 "valor_declarado_brl", "area_m2", "base_area", "brl_m2", "mercado_ok", "motivos_exclusao",
-                "atipico", "razao_mediana_quadra", "distancia_quadra_m"]
+                "atipico", "razao_mediana_quadra", "suspeita_escala", "razao_valor_venal", "valor_venal_brl",
+                "valor_financiado_brl", "fracao_ideal", "uso_iptu", "padrao_iptu", "tipo_unidade", "unidade",
+                "bloco", "andar_provavel", "vagas", "distancia_quadra_m"]
 
 
 class Filtros(BaseModel):
@@ -160,9 +239,14 @@ class Filtros(BaseModel):
     logradouro_contem: Texto | None = Field(None, description="Trecho do nome da rua.")
     numero: Numero | None = Field(None, description="Número do imóvel na rua.")
     cep: Cep | None = None
-    sql: Annotated[str, StringConstraints(pattern=r"^[0-9.\-]{9,16}$")] | None = Field(
+    sql: SqlIptu | None = Field(
         None, description="Cadastro do imóvel no IPTU (SQL), que identifica a unidade.")
     complemento_contem: Texto | None = Field(None, description="Trecho do complemento, como 'BL 3' ou 'AP 21'.")
+    unidade: Unidade | None = Field(
+        None, description="Número da unidade lido do complemento (AP 21, APTO 21 e 21 dão '21'), em geral com "
+                          "logradouro e numero.")
+    bloco: Bloco | None = Field(
+        None, description="Bloco ou torre lido do complemento ('3', 'B').")
     natureza: list[Texto] | None = Field(
         None, description="Naturezas aceitas; cada item casa por trecho do texto (lista em descrever_base).")
     area_min_m2: Area | None = Field(None, description="Área mínima (IPTU), inclusive.")
@@ -177,7 +261,8 @@ class Filtros(BaseModel):
     somente_compra_venda: bool = Field(False, description="Só naturezas de compra e venda.")
     somente_transferencia_total: bool = Field(False, description="Só transferências de 99% a 101% do imóvel.")
     somente_mercado: bool = Field(False, description="Só registros com mercado_ok (regra em descrever_base).")
-    excluir_atipicos: bool = Field(False, description="Exclui registros marcados como atipico.")
+    excluir_atipicos: bool = Field(
+        False, description="Exclui registros marcados como atipico ou suspeita_escala (regras em descrever_base).")
 
     @model_validator(mode="after")
     def validar_periodo(self):
@@ -270,29 +355,54 @@ def preparar_banco(data_dir: Path, manifest: dict, arquivos: list[str], geo: Pat
         resto.unlink(missing_ok=True)
     ipca = carregar_ipca(data_dir, manifest) or {"factors": {}}
     with duckdb.connect(str(parcial)) as db:
-        db.execute("""
+        existentes = {c for c, in db.execute(
+            "SELECT column_name FROM (DESCRIBE SELECT * FROM read_parquet($a, union_by_name=true))",
+            {"a": arquivos}).fetchall()}
+        guia = ", ".join(f"t.{c}::{tipo} AS {c}" if c in existentes else f"NULL::{tipo} AS {c}"
+                         for c, tipo in CAMPOS_GUIA.items())
+        db.execute(f"""
             CREATE TABLE base AS
             SELECT lpad(t.sql, 11, '0') AS sql, t.logradouro, t.numero, t.complemento, t.cep, t.natureza,
-                   t.valor_transacao, t.data_transacao, strftime(t.data_transacao, '%Y-%m') AS mes_transacao,
+                   t.valor_transacao::DOUBLE AS valor_transacao, t.data_transacao, strftime(t.data_transacao, '%Y-%m') AS mes_transacao,
                    t.ano_mes_pag, t.is_compra_venda, t.proporcao_pct::DOUBLE AS proporcao_pct, t.is_transferencia_total,
-                   t.tipo_financiamento, t.segmento, t.area_m2, t.area_util_ok, t.preco_m2, t.mercado_ok,
-                   i.fator AS fator_ipca, g.sq, g.distrito, g.lat, g.lon
+                   t.tipo_financiamento, t.segmento, t.area_m2::DOUBLE AS area_m2, t.area_util_ok,
+                   t.preco_m2::DOUBLE AS preco_m2, t.mercado_ok,
+                   i.fator AS fator_ipca, g.sq, g.distrito, g.lat, g.lon, {guia}
             FROM read_parquet($arquivos, union_by_name=true) t
             LEFT JOIN read_parquet($geo) g ON g.sq = substr(lpad(t.sql, 11, '0'), 1, 6)
             LEFT JOIN (SELECT unnest($meses) AS ym, unnest($fatores) AS fator) i
                    ON i.ym = strftime(t.data_transacao, '%Y-%m')
         """, {"arquivos": arquivos, "geo": str(geo), "meses": list(ipca["factors"]),
               "fatores": list(ipca["factors"].values())})
+        # One parse per distinct complemento (≈15 s for the whole base), joined back below.
+        textos = [c for c, in db.execute("SELECT DISTINCT complemento FROM base WHERE complemento IS NOT NULL")
+                  .fetchall()]
+        lidos = [ler_complemento(c) for c in textos]
+        db.execute("CREATE TABLE complementos AS SELECT * FROM (SELECT unnest($c) AS complemento, "
+                   "unnest($tipo) AS tipo_unidade, unnest($unidade) AS unidade, unnest($bloco) AS bloco, "
+                   "unnest($vagas)::INTEGER AS vagas, unnest($andar)::INTEGER AS andar_provavel)",
+                   {"c": textos, **{k: [l[k] for l in lidos] for k in ("unidade", "bloco", "vagas")},
+                    "tipo": [l["tipo_unidade"] for l in lidos], "andar": [l["andar_provavel"] for l in lidos]})
         # Atypical, as in the Explorer: IPCA-adjusted R$/m² (or value, without area) outside ⅓×–3× the
         # median of market deals of the same segment and fiscal block (≈ the building, for condos),
         # judged only where that group has enough deals. Fixed per edition, so it never depends on filters.
         db.execute(f"""
             CREATE TABLE itbi AS
-            WITH ref AS (
+            WITH escala AS (
+                SELECT b.*, c.* EXCLUDE (complemento),
+                       round(v.razao, 2) AS razao_valor_venal,
+                       v.razao NOT BETWEEN {1 / ESCALA_FATOR!r} AND {ESCALA_FATOR} AS suspeita_escala
+                FROM base b
+                LEFT JOIN complementos c ON c.complemento = b.complemento
+                CROSS JOIN LATERAL (SELECT CASE
+                    WHEN b.is_transferencia_total AND b.valor_venal > 0 AND b.proporcao_pct > 0
+                    THEN b.valor_transacao / (b.valor_venal * b.proporcao_pct / 100) END AS razao) v
+            ), ref AS (
                 SELECT segmento, sq,
                        median(valor_transacao * coalesce(fator_ipca, 1) / area_m2) FILTER (WHERE area_m2 > 0) AS med_m2,
                        median(valor_transacao * coalesce(fator_ipca, 1)) AS med_v
-                FROM base WHERE mercado_ok GROUP BY 1, 2 HAVING count(*) >= {ATIPICO_MIN_N}
+                FROM escala WHERE mercado_ok AND suspeita_escala IS NOT TRUE
+                GROUP BY 1, 2 HAVING count(*) >= {ATIPICO_MIN_N}
             ), razao AS (
                 SELECT b.*, CASE
                     WHEN b.valor_transacao IS NULL OR r.sq IS NULL THEN NULL
@@ -300,7 +410,7 @@ def preparar_banco(data_dir: Path, manifest: dict, arquivos: list[str], geo: Pat
                         THEN b.valor_transacao * coalesce(b.fator_ipca, 1) / b.area_m2 / r.med_m2
                     WHEN r.med_v > 0 THEN b.valor_transacao * coalesce(b.fator_ipca, 1) / r.med_v
                 END AS razao
-                FROM base b LEFT JOIN ref r ON r.sq = b.sq AND r.segmento IS NOT DISTINCT FROM b.segmento
+                FROM escala b LEFT JOIN ref r ON r.sq = b.sq AND r.segmento IS NOT DISTINCT FROM b.segmento
             )
             SELECT * EXCLUDE (razao), round(razao, 2) AS razao_mediana_quadra,
                    razao NOT BETWEEN {1 / ATIPICO_FATOR!r} AND {ATIPICO_FATOR} AS atipico,
@@ -314,6 +424,7 @@ def preparar_banco(data_dir: Path, manifest: dict, arquivos: list[str], geo: Pat
             FROM razao ORDER BY mes_transacao
         """)
         db.execute("DROP TABLE base")
+        db.execute("DROP TABLE complementos")
         db.execute("""
             CREATE TABLE ruas AS
             SELECT logradouro, count(*) AS transacoes,
@@ -466,6 +577,8 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites(), url_publica: st
                 ("naturezas", filtros.natureza,
                  "list_bool_or(list_transform($naturezas, n -> "
                  "contains(lower(strip_accents(natureza)), lower(strip_accents(n)))))"),
+                ("unidade", filtros.unidade and filtros.unidade.upper().lstrip("0"), "unidade = $unidade"),
+                ("bloco", filtros.bloco and (filtros.bloco.upper().lstrip("0") or "0"), "bloco = $bloco"),
                 ("amin", filtros.area_min_m2, "area_m2 >= $amin"), ("amax", filtros.area_max_m2, "area_m2 <= $amax"),
                 ("raio", filtros.raio_m, "distancia_m <= $raio"),
             ]:
@@ -475,7 +588,8 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites(), url_publica: st
             for ligado, condicao in [(filtros.somente_compra_venda, "is_compra_venda"),
                                      (filtros.somente_transferencia_total, "is_transferencia_total"),
                                      (filtros.somente_mercado, "mercado_ok"),
-                                     (filtros.excluir_atipicos, "atipico IS NOT TRUE")]:
+                                     (filtros.excluir_atipicos,
+                                      "atipico IS NOT TRUE AND suspeita_escala IS NOT TRUE")]:
                 if ligado:
                     condicoes.append(condicao)
 
@@ -488,7 +602,8 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites(), url_publica: st
             registros = linhas(db.execute(f"""
                 WITH base AS (
                     SELECT t.*, {mes} AS periodo, {distancia} AS distancia_m,
-                           valor_transacao * {fator} AS valor, preco_m2 * {fator} AS m2
+                           valor_transacao * {fator} AS valor, preco_m2 * {fator} AS m2,
+                           valor_venal * {fator} AS venal, valor_financiado * {fator} AS financiado
                     FROM itbi t
                 )
                 SELECT {projecao} FROM base WHERE {' AND '.join(condicoes)} {sufixo}
@@ -501,7 +616,8 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites(), url_publica: st
         "Antes de filtrar por endereço, use buscar_logradouro para obter a grafia cadastral da rua "
         "(por exemplo, 'rua 25 de janeiro' é R VINTE E CINCO DE JANEIRO). "
         "Para moradores, liste as últimas compras e vendas no endereço exato. Para estimar uma faixa, "
-        "confirme a área construída do IPTU e compare vendas integrais de apartamentos semelhantes no prédio. "
+        "confirme a área construída do IPTU e use estimar_valor; para a trajetória de uma unidade, "
+        "historico_unidade. "
         "Para análises amplas ou muitos registros, use os arquivos Parquet de descrever_base.arquivos_brutos "
         "em vez de paginar listar_transacoes."
     ))
@@ -553,6 +669,11 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites(), url_publica: st
                 "a mediana dos registros mercado_ok do mesmo segmento e quadra fiscal (em condomínios, o prédio), "
                 f"em toda a base. Só é avaliado onde esse grupo tem ao menos {ATIPICO_MIN_N} registros; senão fica "
                 "nulo. razao_mediana_quadra traz a razão. Marca venda em bloco, fração e erro de digitação."),
+            "suspeita_escala": (
+                f"Em transferências integrais, valor declarado fora de 1/{ESCALA_FATOR} a {ESCALA_FATOR} vezes o "
+                "valor venal de referência da guia: provável casa decimal ou zero a mais ou a menos. A mediana "
+                "dessa razão é ~1,15. Nulo sem valor venal ou em transferência parcial. Esses registros não entram "
+                "nas medianas da quadra usadas em atipico."),
             "campos_listagem": {
                 "sql": "Cadastro do imóvel no IPTU (setor, quadra, lote, dígito): identifica a unidade.",
                 "proporcao_pct": "Proporção do imóvel transmitida, em %.",
@@ -564,6 +685,21 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites(), url_publica: st
                 "brl_m2": "valor_brl / area_m2, só quando a área está na faixa do segmento.",
                 "mercado_ok": "Atende à regra de mercado; motivos_exclusao lista o que faltou.",
                 "atipico": "Ver 'atipico'. razao_mediana_quadra: razão contra a mediana da quadra e segmento.",
+                "suspeita_escala": "Ver 'suspeita_escala'. razao_valor_venal: valor declarado / valor venal "
+                                   "proporcional à fração transmitida.",
+                "valor_venal_brl": "Valor venal de referência do imóvel inteiro, da guia (corrigido pelo IPCA "
+                                   "quando moeda='ipca').",
+                "valor_financiado_brl": "Valor financiado declarado na guia; 0 sem financiamento.",
+                "fracao_ideal": "Fração ideal do terreno no IPTU (1 = lote inteiro).",
+                "uso_iptu": "Descrição do uso no IPTU.",
+                "padrao_iptu": "Código e descrição do padrão construtivo no IPTU.",
+                "tipo_unidade, unidade, bloco, andar_provavel, vagas": (
+                    "Lidos por heurística do complemento, que é texto livre: o original continua em complemento. "
+                    "Cobrem a unidade em ~99% dos apartamentos e as vagas em ~1/3. andar_provavel vem do número "
+                    "(82 → 8, 163 → 16, 905 → 9, 1213 → 12) ou de 'ANDAR' escrito no texto."),
+                "distancia_quadra_m": "Só na busca por raio: distância entre centroides de quadras.",
+                "nao_incluidos_por_padrao": ["valor_declarado_brl (incluído com moeda='ipca')", "razao_valor_venal",
+                                             "fracao_ideal", "uso_iptu", "tipo_unidade"],
             },
             "criterios": [
                 "O índice IPCA usa o mês da transação. Sem índice para o mês, a DTI conta no volume de registros "
@@ -635,8 +771,16 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites(), url_publica: st
         "valor_brl": "round(valor, 2)", "valor_declarado_brl": "valor_transacao", "area_m2": "area_m2",
         "base_area": "base_area", "brl_m2": "round(m2, 2)", "mercado_ok": "coalesce(mercado_ok, false)",
         "motivos_exclusao": "motivos_exclusao", "atipico": "atipico",
-        "razao_mediana_quadra": "razao_mediana_quadra", "distancia_quadra_m": "round(distancia_m, 1)",
+        "razao_mediana_quadra": "razao_mediana_quadra", "suspeita_escala": "suspeita_escala",
+        "razao_valor_venal": "razao_valor_venal", "valor_venal_brl": "round(venal)",
+        "valor_financiado_brl": "round(financiado)", "fracao_ideal": "round(fracao_ideal, 6)",
+        "uso_iptu": "desc_uso", "padrao_iptu": "CASE WHEN padrao IS NOT NULL THEN padrao || ' ' || desc_padrao END",
+        "tipo_unidade": "tipo_unidade", "unidade": "unidade", "bloco": "bloco", "andar_provavel": "andar_provavel",
+        "vagas": "vagas", "distancia_quadra_m": "round(distancia_m, 1)",
     }
+    # Without `campos`: what a reader needs to judge each record; the rest on request.
+    campos_padrao = [c for c in colunas_listagem if c not in {
+        "razao_valor_venal", "fracao_ideal", "uso_iptu", "tipo_unidade", "valor_declarado_brl"}]
     ordens = {
         "recentes": "periodo DESC NULLS LAST, data_transacao DESC NULLS LAST",
         "antigas": "periodo ASC NULLS LAST, data_transacao ASC NULLS LAST",
@@ -652,16 +796,18 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites(), url_publica: st
                           deslocamento: Annotated[int, Field(ge=0)] = 0, ordenar_por: Ordem = "recentes",
                           campos: list[Campo] | None = None,
                           formato: Literal["json", "csv"] = "json") -> dict[str, Any]:
-        """Lista registros, com o SQL da unidade, a proporção transmitida e as marcas mercado_ok e atipico.
+        """Lista registros, com o SQL da unidade, a proporção transmitida, dados da guia e as marcas
+        mercado_ok, atipico e suspeita_escala.
 
         Reutilize proximo_deslocamento com os mesmos argumentos para continuar. `campos` escolhe as colunas
-        (padrão: todas); formato='csv' devolve uma tabela compacta em `csv`. Para muitos registros, use os
+        (padrão: as principais; a lista completa está em descrever_base.campos_listagem); formato='csv'
+        devolve uma tabela compacta em `csv`. Para muitos registros, use os
         arquivos de descrever_base.arquivos_brutos."""
         if ordenar_por == "mais_proximas" and not filtros.tem_centro:
             raise ToolError("ordenar_por='mais_proximas' exige uma busca por raio.")
-        escolhidos = list(dict.fromkeys(campos or colunas_listagem))
-        if filtros.moeda != "ipca" and campos is None:
-            escolhidos.remove("valor_declarado_brl")
+        escolhidos = list(dict.fromkeys(campos or campos_padrao))
+        if filtros.moeda == "ipca" and campos is None:
+            escolhidos.insert(escolhidos.index("valor_brl") + 1, "valor_declarado_brl")
         if not filtros.tem_centro and "distancia_quadra_m" in escolhidos:
             if campos is not None:
                 raise ToolError("distancia_quadra_m só existe numa busca por raio.")
@@ -683,7 +829,9 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites(), url_publica: st
             escritor.writerow(escolhidos)
             for r in registros:
                 escritor.writerow(["|".join(v) if isinstance(v, list) else "" if v is None
-                                   else str(v).lower() if isinstance(v, bool) else v for v in r.values()])
+                                   else str(v).lower() if isinstance(v, bool)
+                                   else int(v) if isinstance(v, float) and v.is_integer() else v
+                                   for v in r.values()])
             resposta["csv"] = tabela.getvalue()
         else:
             resposta["registros"] = registros
@@ -798,6 +946,170 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites(), url_publica: st
         return {**resposta, "criterio": criterio, "total_encontrado": total, "ha_mais": total > len(candidatos),
                 "candidatos": candidatos}
 
+    def mes_deslocado(mes: str, meses: int) -> str:
+        ano, m = map(int, mes.split("-"))
+        total = ano * 12 + m - 1 + meses
+        return f"{total // 12:04d}-{total % 12 + 1:02d}"
+
+    @servidor.tool()
+    def historico_unidade(sql: SqlIptu | None = None, logradouro: Texto | None = None, numero: Numero | None = None,
+                          unidade: Unidade | None = None, bloco: Bloco | None = None) -> dict[str, Any]:
+        """Histórico de uma unidade: todas as DTIs do mesmo SQL do IPTU, em ordem, e a valorização nominal
+        e real (IPCA) entre vendas integrais sucessivas.
+
+        Passe `sql`, ou `logradouro` (grafia de buscar_logradouro) + `numero` + `unidade` (e `bloco`, se houver).
+        Se a unidade casar com mais de um SQL, a resposta lista os candidatos."""
+        if sql is None:
+            if not (logradouro and numero is not None and unidade):
+                raise ToolError("Informe sql, ou logradouro, numero e unidade.")
+            achados = consultar(
+                "sql, list_sort(list_distinct(list(complemento)))[1:5] AS complementos, "
+                "max(area_m2) AS area_m2, count(*) AS transacoes",
+                Filtros(logradouro=logradouro, numero=numero, unidade=unidade, bloco=bloco),
+                "AND sql IS NOT NULL GROUP BY sql ORDER BY transacoes DESC, sql LIMIT 21")["resultados"]
+            if len(achados) != 1:
+                return {**contexto, "status": "unidade_ambigua" if achados else "unidade_nao_encontrada",
+                        "candidatos": achados[:20], "instrucao": (
+                            "Escolha um SQL e repita com sql=..., ou informe o bloco." if achados else
+                            "Nenhuma DTI com essa unidade. Confira a grafia com buscar_logradouro, a unidade e "
+                            "o número, ou liste o prédio com listar_transacoes.")}
+            sql = achados[0]["sql"]
+        resposta = consultar(
+            "CAST(data_transacao AS DATE)::VARCHAR AS data_transacao, ano_mes_pag AS mes_pagamento, natureza, "
+            "round(proporcao_pct, 2) AS proporcao_pct, valor_transacao AS valor_declarado_brl, "
+            "round(valor_transacao * fator_ipca, 2) AS valor_ipca_brl, area_m2, complemento, logradouro, "
+            "numero::BIGINT AS numero, segmento, coalesce(mercado_ok, false) AS mercado_ok, atipico, suspeita_escala, "
+            "coalesce(is_compra_venda AND is_transferencia_total, false) AS venda_integral",
+            Filtros(sql=sql), "ORDER BY data_transacao NULLS LAST, ano_mes_pag LIMIT 200")
+        registros = resposta.pop("resultados")
+        resposta.update(sql=re.sub(r"\D", "", sql).zfill(11), quantidade=len(registros), registros=registros,
+                        base_ipca=ipca["base"] if ipca else None)
+        if not registros:
+            return {**resposta, "status": "sql_nao_encontrado"}
+        vendas = [r for r in registros if r["venda_integral"] and not r["suspeita_escala"] and r["data_transacao"]]
+        revendas = []
+        for antes, depois in zip(vendas, vendas[1:]):
+            anos = (date.fromisoformat(depois["data_transacao"])
+                    - date.fromisoformat(antes["data_transacao"])).days / 365.25
+            item = {"de": antes["data_transacao"], "ate": depois["data_transacao"], "anos": round(anos, 1),
+                    "valor_inicial_brl": antes["valor_declarado_brl"], "valor_final_brl": depois["valor_declarado_brl"],
+                    "variacao_nominal_pct": round(100 * (depois["valor_declarado_brl"] / antes["valor_declarado_brl"] - 1), 1)}
+            if antes["valor_ipca_brl"] and depois["valor_ipca_brl"]:
+                real = depois["valor_ipca_brl"] / antes["valor_ipca_brl"]
+                item["variacao_real_pct"] = round(100 * (real - 1), 1)
+                if anos >= 1:
+                    item["variacao_real_anual_pct"] = round(100 * (real ** (1 / anos) - 1), 1)
+            revendas.append(item)
+        resposta["revendas"] = revendas
+        ressalvas = ["Valores declarados pelo contribuinte; a variação real usa o IPCA do mês de cada transação.",
+                     "Só entram em revendas as compras e vendas integrais sem suspeita_escala."]
+        if any(r["proporcao_pct"] is not None and r["proporcao_pct"] < 99 for r in registros):
+            ressalvas.append("Há transferências parciais: em lote ainda não individualizado, o mesmo SQL pode "
+                             "reunir várias unidades.")
+        if len({r["area_m2"] for r in registros if r["area_m2"]}) > 1:
+            ressalvas.append("A área do IPTU mudou entre registros (reforma, unificação ou correção cadastral).")
+        resposta["ressalvas"] = ressalvas
+        return resposta
+
+    @servidor.tool()
+    def estimar_valor(logradouro: Texto | None = None, numero: Numero | None = None, sql: SqlIptu | None = None,
+                      area_iptu_m2: Annotated[float, Field(gt=0, le=5000, allow_inf_nan=False)] | None = None,
+                      segmento: Texto | None = None,
+                      meses: Annotated[int, Field(ge=6, le=120)] = 36) -> dict[str, Any]:
+        """Faixa indicativa de valor de um imóvel pelas vendas comparáveis: P25, mediana e P75 do R$/m²
+        (corrigido pelo IPCA) vezes a área do IPTU, com os comparáveis, as exclusões e a tendência por ano.
+
+        Passe `sql` (área, prédio e segmento saem do cadastro) ou `logradouro` (de buscar_logradouro) +
+        `numero` + `area_iptu_m2`. Procura comparáveis do mesmo segmento nos últimos `meses`: no prédio com
+        área parecida (±25%), no prédio todo, e depois num raio de 300 m e de 700 m com área parecida, até
+        reunir 5 vendas de mercado não atípicas. É uma descrição das vendas, não uma avaliação: andar, vista,
+        vagas e conservação não entram."""
+        imovel: dict[str, Any] = {"logradouro": logradouro, "numero": numero, "area_iptu_m2": area_iptu_m2,
+                                  "segmento": segmento, "sql": sql}
+        if sql is not None:
+            ultimo = consultar("logradouro, numero::BIGINT AS numero, area_m2, segmento, complemento",
+                               Filtros(sql=sql), "ORDER BY data_transacao DESC NULLS LAST LIMIT 1")["resultados"]
+            if not ultimo:
+                raise ToolError("SQL sem DTIs na base. Informe logradouro, numero e area_iptu_m2.")
+            u = ultimo[0]
+            imovel.update(sql=re.sub(r"\D", "", sql).zfill(11), complemento=u["complemento"],
+                          logradouro=logradouro or u["logradouro"],
+                          numero=u["numero"] if numero is None else numero,
+                          area_iptu_m2=area_iptu_m2 or u["area_m2"], segmento=segmento or u["segmento"],
+                          area_fonte="informada" if area_iptu_m2 else "cadastro_da_ultima_dti")
+        imovel["segmento"] = imovel["segmento"] or "apt_condominio"
+        if not imovel["logradouro"] or imovel["numero"] is None:
+            raise ToolError("Informe sql, ou logradouro e numero.")
+        area = imovel["area_iptu_m2"]
+        if not area:
+            raise ToolError("Informe area_iptu_m2 (a área construída do IPTU, não a privativa).")
+        predio = {"logradouro": imovel["logradouro"], "numero": imovel["numero"]}
+        quadras = consultar("sq, count(*) AS n", Filtros(**predio),
+                            "AND sq IS NOT NULL GROUP BY sq ORDER BY n DESC LIMIT 1")["resultados"]
+        if not quadras:
+            return {**contexto, "status": "predio_nao_encontrado", "imovel": imovel, "instrucao": (
+                "Nenhuma DTI no endereço. Confirme a grafia cadastral com buscar_logradouro.")}
+        fim = manifest["max_ano_mes_pag"]
+        comum = {"segmento": imovel["segmento"], "de": mes_deslocado(fim, 1 - meses), "ate": fim}
+        parecida = {"area_min_m2": round(area * 0.75, 2), "area_max_m2": round(area * 1.25, 2)}
+        entorno = {"centro_quadra": quadras[0]["sq"]}
+        niveis = [("predio_area_parecida", {**predio, **parecida}), ("predio", predio),
+                  ("raio_300m_area_parecida", {**entorno, "raio_m": 300, **parecida}),
+                  ("raio_700m_area_parecida", {**entorno, "raio_m": 700, **parecida})]
+        qualidade = {"somente_mercado": True, "excluir_atipicos": True, "moeda": "ipca" if ipca else "nominal"}
+        metricas = ("count(m2) AS n, round(quantile_cont(m2, 0.25)) AS p25, round(median(m2)) AS mediana, "
+                    "round(quantile_cont(m2, 0.75)) AS p75")
+        tentativas = []
+        for nome, local in niveis:
+            stats = (consultar(metricas, Filtros(**local, **comum, **qualidade)).get("resultados") or [{"n": 0}])[0]
+            tentativas.append({"nivel": nome, "comparaveis": stats["n"]})
+            if stats["n"] >= 5:
+                break
+        resposta = {**contexto, "imovel": imovel, "periodo": {"de": comum["de"], "ate": fim,
+                                                              "referencia": "data da transação"},
+                    "moeda": qualidade["moeda"], "base_ipca": ipca["base"] if ipca else None,
+                    "tentativas": tentativas}
+        if stats["n"] < 5:
+            return {**resposta, "status": "amostra_insuficiente", "instrucao": (
+                "Menos de 5 vendas comparáveis mesmo a 700 m. Amplie `meses`, confira o segmento ou mostre "
+                "o histórico do prédio com listar_transacoes.")}
+        filtros_nivel = {**local, **comum}
+        resposta.update(
+            status="ok", nivel=nome, comparaveis_usados=stats["n"],
+            brl_m2={"p25": stats["p25"], "mediana": stats["mediana"], "p75": stats["p75"]},
+            valor_estimado_brl={nome_faixa: int(round(stats[q] * area, -3)) for nome_faixa, q in
+                                [("inferior", "p25"), ("central", "mediana"), ("superior", "p75")]})
+        resposta["comparaveis"] = consultar(
+            "CAST(data_transacao AS DATE)::VARCHAR AS data_transacao, logradouro, numero::BIGINT AS numero, "
+            "complemento, unidade, andar_provavel, area_m2, round(valor) AS valor_brl, round(m2) AS brl_m2"
+            + (", round(distancia_m) AS distancia_quadra_m" if "raio_m" in local else ""),
+            Filtros(**filtros_nivel, **qualidade),
+            "ORDER BY data_transacao DESC NULLS LAST, sql LIMIT 12")["resultados"]
+        # Same place, segment, area and period, before the quality filters: what was left out and why.
+        exclusoes = consultar(
+            "count(*) AS dtis, count(*) FILTER (mercado_ok AND atipico IS NOT TRUE AND suspeita_escala IS NOT TRUE) "
+            "AS usadas, count(*) FILTER (list_contains(motivos_exclusao, 'nao_compra_venda')) AS nao_compra_venda, "
+            "count(*) FILTER (list_contains(motivos_exclusao, 'transferencia_parcial')) AS transferencia_parcial, "
+            "count(*) FILTER (list_contains(motivos_exclusao, 'area_fora_da_faixa')) AS area_fora_da_faixa, "
+            "count(*) FILTER (list_contains(motivos_exclusao, 'preco_m2_fora_da_faixa')) AS preco_m2_fora_da_faixa, "
+            "count(*) FILTER (mercado_ok AND atipico) AS atipico, "
+            "count(*) FILTER (mercado_ok AND suspeita_escala) AS suspeita_escala",
+            Filtros(**filtros_nivel))["resultados"][0]
+        resposta["exclusoes"] = exclusoes
+        resposta["tendencia_anual"] = consultar(
+            "left(periodo, 4) AS ano, count(m2) AS vendas, round(median(m2)) AS mediana_brl_m2",
+            Filtros(**{**filtros_nivel, "de": mes_deslocado(fim, -59)}, **qualidade),
+            "GROUP BY 1 ORDER BY 1")["resultados"]
+        resposta["ressalvas"] = [
+            "Faixa = P25, mediana e P75 do R$/m² das vendas comparáveis vezes a área construída do IPTU "
+            "(inclui áreas comuns). Valores arredondados ao milhar.",
+            "Valores declarados na guia do ITBI, que podem ficar abaixo do preço real.",
+            "Andar, vista, vagas, reforma e conservação não entram; os comparáveis mostram unidade e andar provável.",
+        ]
+        if nome != "predio_area_parecida":
+            resposta["ressalvas"].append(f"Poucas vendas no próprio prédio: comparáveis do nível '{nome}'.")
+        return resposta
+
     @servidor.prompt()
     def meu_apartamento(logradouro: Texto, numero: Numero,
                         area_iptu_m2: Annotated[float, Field(gt=0, allow_inf_nan=False)] | None = None) -> str:
@@ -805,33 +1117,19 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites(), url_publica: st
         predio = {"logradouro": logradouro, "numero": numero}
         historico = listar_transacoes(**predio, segmento="apt_condominio", somente_compra_venda=True, limite=5,
                                       campos=["data_transacao", "complemento", "area_m2", "valor_brl", "brl_m2",
-                                              "natureza", "proporcao_pct", "atipico"])
+                                              "unidade", "natureza", "proporcao_pct", "atipico",
+                                              "suspeita_escala"])
         dados = {**contexto, "predio": predio, "ultimas_vendas_nominais": historico.get("registros", [])}
         if area_iptu_m2 is not None:
-            # First day of the 24-month window ending in the latest published payment month.
-            inicio = ultimo_pagamento.replace(year=ultimo_pagamento.year - 2)
-            inicio = (inicio + timedelta(days=32)).replace(day=1)
-            resumo = resumir_transacoes(
-                **predio, segmento="apt_condominio", somente_mercado=True, excluir_atipicos=True,
-                de=inicio.strftime("%Y-%m"), ate=manifest["max_ano_mes_pag"],
-                area_min_m2=round(area_iptu_m2 * 0.9, 4), area_max_m2=round(area_iptu_m2 * 1.1, 4),
-                moeda="ipca" if ipca else "nominal")
-            amostra, = resumo["resultados"]
-            dados.update(comparaveis=resumo, area_iptu_m2=area_iptu_m2)
-            if not amostra["amostra_m2_pequena"]:
-                dados["referencia_brl"] = {
-                    nome: round(amostra[coluna] * area_iptu_m2)
-                    for nome, coluna in [("inferior", "p25_brl_m2"), ("central", "mediana_brl_m2"),
-                                         ("superior", "p75_brl_m2")]
-                }
+            dados["estimativa"] = estimar_valor(**predio, area_iptu_m2=area_iptu_m2, meses=24)
         return (
             "Responda ao morador em português. Mostre as últimas vendas registradas com data, área e valor "
-            "nominal declarado. Se houver referência, apresente a faixa arredondada, a mediana, o mês-base "
-            "ou moeda nominal, o período e a amostra. A faixa usa os quartis do preço por m² multiplicados "
-            "pela área construída do IPTU. Andar, vista e estado de conservação podem influenciar o preço. "
+            "nominal declarado. Se houver estimativa com status ok, apresente a faixa, a mediana, o mês-base "
+            "do IPCA, o período, o nível dos comparáveis (prédio ou entorno) e a amostra, e cite as ressalvas. "
+            "Andar, vista e estado de conservação podem influenciar o preço. "
             "Se faltar área, pergunte pela área construída do IPTU após mostrar o histórico. "
-            "Com menos de cinco comparáveis válidos, informe a contagem e ofereça pesquisar o entorno "
-            "separadamente. Se o prédio não tiver registros, confirme a grafia cadastral com buscar_logradouro. "
+            "Com amostra insuficiente, informe a contagem e ofereça ampliar o período. "
+            "Se o prédio não tiver registros, confirme a grafia cadastral com buscar_logradouro. "
             "Cite a fonte e o último mês de pagamento. Dados da consulta:\n" + json.dumps(dados, ensure_ascii=False)
         )
 

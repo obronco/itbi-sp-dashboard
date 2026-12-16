@@ -97,7 +97,9 @@ Conecte o cliente a `https://re.cernum.ia.br/mcp`.
 | Qual foi a mediana do m² nas vendas integrais de apartamentos em Pinheiros em 2025? | `resumir_transacoes` com referência `transacao`, o mesmo intervalo, distrito `Pinheiros`, segmento `apt_condominio` e `somente_mercado=true`. O resultado inclui quantas DTIs têm preço por m² válido. |
 | Quais foram as últimas transações na Rua Direita, no distrito da Sé? | `listar_transacoes` com `logradouro_contem="Direita"` e `distrito="Sé"`. O campo `limite` aceita de 1 a 100 registros, e `ha_mais` indica se há outros. |
 | Quais vendas do bloco 3 saíram fora da curva? | `listar_transacoes` com `logradouro` e `numero` do prédio, `complemento_contem="BL 3"` e `ordenar_por="maior_brl_m2"`. Cada registro traz o SQL da unidade, a proporção transmitida, `mercado_ok` com os motivos de exclusão e `atipico` com a razão contra a mediana do prédio. |
-| Quantas vezes a mesma unidade foi vendida? | `listar_transacoes` com `sql` (o cadastro do IPTU de um registro anterior) e `ordenar_por="antigas"`. |
+| Quantas vezes a mesma unidade foi vendida, e quanto valorizou? | `historico_unidade` com `sql` (o cadastro do IPTU) ou com `logradouro`, `numero` e `unidade` (e `bloco`). Devolve todas as DTIs da unidade e, entre vendas integrais sucessivas, a variação nominal e real (IPCA), também ao ano. |
+| Quanto vale um apartamento de 70 m² neste prédio? | `estimar_valor` com `logradouro`, `numero` e `area_iptu_m2`, ou só com o `sql` da unidade. Usa P25, mediana e P75 do R$/m² corrigido das vendas de mercado não atípicas dos últimos 36 meses: no prédio com área parecida (±25%), no prédio todo, ou a 300 m e 700 m, até reunir 5. Traz os comparáveis, o que foi excluído e por quê, e a mediana por ano. |
+| Quais vendas parecem ter erro de digitação no valor? | `listar_transacoes` com `campos` incluindo `suspeita_escala` e `razao_valor_venal`: transferências integrais com valor declarado 10× acima ou abaixo do valor venal de referência da guia. |
 
 ### Base completa para download
 
@@ -121,7 +123,9 @@ WHERE mercado_ok GROUP BY 1;
 
 Em clientes com suporte a prompts MCP, selecione `meu_apartamento` e informe o logradouro cadastral e o número do prédio. O agente recebe até cinco compras e vendas de apartamentos no endereço, ordenadas pela data da transação, com a metragem do IPTU e o valor declarado na ocasião.
 
-Se você também informar `area_iptu_m2` (a área construída no IPTU), o agente recebe uma referência de preço baseada em apartamentos do prédio com metragem até 10% maior ou menor. A consulta usa compras e vendas de mercado, sem atípicas, nos 24 meses até o último mês de pagamento publicado. Com pelo menos cinco preços válidos, multiplica a área informada pelos percentis 25, 50 e 75 do preço por m². A referência usa reais do mês-base do IPCA quando o índice está disponível. O histórico continua disponível mesmo quando há poucos comparáveis ou quando o morador só conhece a área privativa.
+Se você também informar `area_iptu_m2` (a área construída no IPTU), o prompt chama `estimar_valor` com uma janela de 24 meses: faixa P25–P75 em reais do mês-base do IPCA, os comparáveis usados (no prédio ou, com poucas vendas, no entorno) e as exclusões. O histórico continua disponível mesmo quando há poucos comparáveis ou quando o morador só conhece a área privativa.
+
+Cada registro de `listar_transacoes` traz também os dados da guia (valor venal de referência, valor financiado, padrão do IPTU; fração ideal e uso sob pedido em `campos`) e o complemento lido por heurística: `unidade`, `bloco`, `andar_provavel` e `vagas` (`"AP 132 E 3VGS"` → unidade 132, andar 13, 3 vagas). O texto original continua em `complemento`. Os filtros `unidade` e `bloco` usam essa leitura.
 
 ### Comparar um prédio com o entorno
 
@@ -140,7 +144,7 @@ Os filtros são argumentos diretos de `resumir_transacoes` e `listar_transacoes`
 
 Use os mesmos argumentos em `listar_transacoes` para conferir as vendas. `ordenar_por` aceita `recentes`, `antigas`, `maior_valor`, `menor_valor`, `maior_brl_m2`, `menor_brl_m2`, `maior_area`, `menor_area` e, numa busca por raio, `mais_proximas`. `campos` escolhe as colunas e `formato="csv"` devolve uma tabela compacta: 100 registros de um prédio ocupam ~34 mil caracteres em JSON com todas as colunas, ~14 mil em CSV e ~3 mil em CSV com cinco colunas. Enquanto `ha_mais` for verdadeiro, envie `proximo_deslocamento` como `deslocamento` na página seguinte.
 
-`mercado_ok` exige compra e venda, transferência de 99% a 101%, área do IPTU na faixa do segmento e R$/m² entre 100 e 150.000; `motivos_exclusao` diz o que faltou. `atipico` marca R$/m² corrigido pelo IPCA fora de ⅓× a 3× a mediana das vendas de mercado da mesma quadra fiscal e segmento (com ao menos 5 vendas), a mesma regra do Explorer. As regras completas e as faixas de área estão em `descrever_base`.
+`mercado_ok` exige compra e venda, transferência de 99% a 101%, área do IPTU na faixa do segmento e R$/m² entre 100 e 150.000; `motivos_exclusao` diz o que faltou. `atipico` marca R$/m² corrigido pelo IPCA fora de ⅓× a 3× a mediana das vendas de mercado da mesma quadra fiscal e segmento (com ao menos 5 vendas), a mesma regra do Explorer. `suspeita_escala` marca transferências integrais com valor declarado fora de 1/10× a 10× o valor venal de referência (mediana dessa razão: ~1,15), provável casa decimal ou zero trocado; `excluir_atipicos` tira os dois. As regras completas e as faixas de área estão em `descrever_base`.
 
 ### Comparar distritos e períodos
 
@@ -185,6 +189,8 @@ The Prefeitura renames the current year's Excel every month, so `scripts/downloa
 - **Imprimir / salvar PDF**: print stylesheet (white, no sidebar) with a header listing the active filters, an optional name for who prepared it, the date and the link back to the same view; the map prints as a snapshot.
 - All filters are mirrored in the page URL, so a filtered view can be shared as a link.
 - Exact re-published DTI rows (same property, date, value and street) are deduplicated before the parquet is written.
+- The sheets store numbers as Excel numbers (`573915.07`) and, rarely, as Brazilian-formatted text (`573.915,07`); `to_numeric` in `scripts/preprocess_itbi.py` handles both per cell. Until December 2026 it read every cell as text and dropped the decimal point, so values with cents came out 10× or 100× too large (a third of the rows; 2025 summed to R$ 2.4 trillion instead of R$ 141 billion) and *Proporção Transmitida (%)* — a percentage in every year, 0.01 = 0.01% — was misread.
+- Guide fields kept since then: `valor_venal` (valor venal de referência of the whole property), `valor_financiado`, `fracao_ideal`, `uso` / `desc_uso` and `padrao` / `desc_padrao` (IPTU). They add ~25% to each year's file.
 
 ## License / attribution
 

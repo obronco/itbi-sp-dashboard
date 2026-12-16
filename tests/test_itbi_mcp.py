@@ -12,7 +12,7 @@ from urllib.request import urlopen
 import duckdb
 from mcp.client import Client
 
-from scripts.itbi_mcp import (FAIXAS_AREA_SEGMENTO, Limites, criar_servidor, por_extenso,
+from scripts.itbi_mcp import (FAIXAS_AREA_SEGMENTO, Limites, criar_servidor, ler_complemento, por_extenso,
                                variantes_logradouro)
 
 
@@ -119,8 +119,8 @@ class ConsultasITBI(unittest.IsolatedAsyncioTestCase):
             resposta = await c.get_prompt("meu_apartamento", args)
             dados = json.loads(resposta.messages[0].content.text.splitlines()[-1])
             self.assertEqual(len(dados["ultimas_vendas_nominais"]), 2)
-            self.assertEqual(dados["comparaveis"]["resultados"][0]["transacoes_com_preco_m2"], 1)
-            self.assertNotIn("referencia_brl", dados)
+            self.assertEqual(dados["estimativa"]["status"], "amostra_insuficiente")
+            self.assertNotIn("valor_estimado_brl", dados["estimativa"])
 
     async def test_transporte_http(self):
         with socket.socket() as s:
@@ -293,6 +293,101 @@ class ConsultasITBI(unittest.IsolatedAsyncioTestCase):
             self.assertIn("150.000", descricao["mercado_ok"]["regra"])
             self.assertEqual(descricao["limites"]["requisicoes_por_minuto_por_ip"], 60)
             self.assertEqual(descricao["naturezas"]["1.Compra e venda"], 7)
+
+    def test_ler_complemento(self):
+        casos = {
+            "AP 132 E 3VGS": {"tipo_unidade": "apartamento", "unidade": "132", "vagas": 3, "andar_provavel": 13},
+            "APTO 1103 BL C": {"tipo_unidade": "apartamento", "unidade": "1103", "bloco": "C", "andar_provavel": 11},
+            "TORRE 02 APT 1414": {"tipo_unidade": "apartamento", "unidade": "1414", "bloco": "2", "andar_provavel": 14},
+            "AP 905 E VG": {"tipo_unidade": "apartamento", "unidade": "905", "vagas": 1, "andar_provavel": 9},
+            "AP 34 TORRE": {"tipo_unidade": "apartamento", "unidade": "34", "andar_provavel": 3},
+            "AP 72 7 AND": {"tipo_unidade": "apartamento", "unidade": "72", "andar_provavel": 7},
+            "CJ 608": {"tipo_unidade": "sala", "unidade": "608", "andar_provavel": 6},
+            "VG 133": {"tipo_unidade": "vaga", "unidade": "133"},
+            "407": {"unidade": "407", "andar_provavel": 4},
+            "LT 30 Q 49": {},
+        }
+        for texto, esperado in casos.items():
+            with self.subTest(texto=texto):
+                self.assertEqual({k: v for k, v in ler_complemento(texto).items() if v is not None}, esperado)
+
+    async def test_guia_escala_historico_e_estimativa(self):
+        pasta = self.pasta / "guia"
+        pasta.mkdir()
+        arquivo = pasta / "itbi_2025.parquet"
+        with duckdb.connect() as db:
+            # Unit 11 sold twice (Dec 2024, IPCA factor 2, and Jan 2025); AP 32 declared at 10x
+            # (venal 200 mil: suspeita_escala). Guide fields as preprocess_itbi.py writes them.
+            db.execute("""
+                COPY (SELECT sql, d AS data_transacao, v AS valor_transacao, v / 50.0 AS preco_m2,
+                    true AS is_compra_venda, true AS mercado_ok, 100.0 AS proporcao_pct,
+                    true AS is_transferencia_total, true AS area_util_ok, strftime(d, '%Y-%m') AS ano_mes_pag,
+                    'apt_condominio' AS segmento, '01000000' AS cep, 'R SÉ' AS logradouro, 10 AS numero,
+                    c AS complemento, 50.0 AS area_m2, '1.Compra e venda' AS natureza,
+                    NULL::VARCHAR AS tipo_financiamento, 200000::BIGINT AS valor_venal,
+                    0::BIGINT AS valor_financiado, 0.01::FLOAT AS fracao_ideal, 20::SMALLINT AS uso,
+                    22::SMALLINT AS padrao, 'APARTAMENTO EM CONDOMÍNIO' AS desc_uso,
+                    'RESIDENCIAL VERTICAL' AS desc_padrao
+                FROM (VALUES
+                    ('00100200011', DATE '2025-01-02', 250000, 'AP 11 E VG'),
+                    ('00100200012', DATE '2025-01-03', 245000, 'APTO 12'),
+                    ('00100200021', DATE '2025-01-04', 255000, 'AP 21 BL 3'),
+                    ('00100200022', DATE '2025-01-05', 260000, 'AP 22 TORRE 3'),
+                    ('00100200031', DATE '2025-01-06', 240000, 'AP 31 E 2VGS'),
+                    ('00100200032', DATE '2025-01-07', 2500000, 'AP 32'),
+                    ('00100200011', DATE '2024-12-31', 100000, 'AP 11')
+                ) t(sql, d, v, c)) TO ? (FORMAT PARQUET)
+            """, [str(arquivo)])
+        (pasta / "ipca.json").write_text(json.dumps({"base": "2025-01", "factors": {"2024-12": 2.0, "2025-01": 1.0}}))
+        (pasta / "manifest.json").write_text(json.dumps({
+            "ipca": {"base": "2025-01"}, "generated": "2025-03-01", "max_data_transacao": "2025-01-07",
+            "max_ano_mes_pag": "2025-01",
+            "years": [{"year": 2025, "file": arquivo.name, "rows": 7, "bytes": arquivo.stat().st_size}],
+        }))
+        async with Client(criar_servidor(pasta), raise_exceptions=False) as c:
+            todos = (await c.call_tool("listar_transacoes", {"limite": 100})).structured_content["registros"]
+            por_ap = {r["complemento"]: r for r in todos}
+            self.assertEqual((por_ap["AP 32"]["suspeita_escala"], por_ap["AP 11 E VG"]["suspeita_escala"]), (True, False))
+            self.assertEqual(por_ap["AP 11 E VG"]["valor_venal_brl"], 200000)
+            self.assertEqual(por_ap["AP 11 E VG"]["padrao_iptu"], "22 RESIDENCIAL VERTICAL")
+            self.assertEqual((por_ap["AP 11 E VG"]["unidade"], por_ap["AP 11 E VG"]["vagas"]), ("11", 1))
+            self.assertEqual((por_ap["AP 22 TORRE 3"]["bloco"], por_ap["AP 31 E 2VGS"]["vagas"]), ("3", 2))
+            self.assertNotIn("fracao_ideal", por_ap["AP 32"])
+            extra = (await c.call_tool("listar_transacoes", {"sql": "00100200032", "campos": [
+                "razao_valor_venal", "fracao_ideal", "uso_iptu"]})).structured_content["registros"]
+            self.assertEqual(extra, [{"razao_valor_venal": 12.5, "fracao_ideal": 0.01,
+                                      "uso_iptu": "APARTAMENTO EM CONDOMÍNIO"}])
+            limpos = (await c.call_tool("resumir_transacoes", {"excluir_atipicos": True})).structured_content
+            self.assertEqual(limpos["resultados"][0]["transacoes"], 6)
+            bloco = (await c.call_tool("listar_transacoes", {"unidade": "21", "bloco": "03", "campos": ["sql"]}))
+            self.assertEqual(bloco.structured_content["registros"], [{"sql": "00100200021"}])
+
+            historico = (await c.call_tool("historico_unidade", {"logradouro": "R SE", "numero": 10,
+                                                                 "unidade": "11"})).structured_content
+            self.assertEqual(historico["sql"], "00100200011")
+            self.assertEqual([r["valor_ipca_brl"] for r in historico["registros"]], [200000, 250000])
+            revenda, = historico["revendas"]
+            self.assertEqual((revenda["variacao_nominal_pct"], revenda["variacao_real_pct"]), (150.0, 25.0))
+            self.assertNotIn("variacao_real_anual_pct", revenda)
+            ambigua = (await c.call_tool("historico_unidade", {"logradouro": "R SE", "numero": 10,
+                                                               "unidade": "99"})).structured_content
+            self.assertEqual(ambigua["status"], "unidade_nao_encontrada")
+            self.assertTrue((await c.call_tool("historico_unidade", {"numero": 10})).is_error)
+
+            estimativa = (await c.call_tool("estimar_valor", {"sql": "001.002.0001-1"})).structured_content
+            self.assertEqual((estimativa["status"], estimativa["nivel"]), ("ok", "predio_area_parecida"))
+            self.assertEqual(estimativa["imovel"]["area_iptu_m2"], 50)
+            self.assertEqual(estimativa["brl_m2"], {"p25": 4825, "mediana": 4950, "p75": 5075})
+            self.assertEqual(estimativa["valor_estimado_brl"], {"inferior": 241000, "central": 248000,
+                                                                "superior": 254000})
+            self.assertEqual((estimativa["exclusoes"]["dtis"], estimativa["exclusoes"]["suspeita_escala"]), (7, 1))
+            self.assertEqual(len(estimativa["comparaveis"]), 6)
+            self.assertEqual(estimativa["tendencia_anual"], [{"ano": "2024", "vendas": 1, "mediana_brl_m2": 4000},
+                                                             {"ano": "2025", "vendas": 5, "mediana_brl_m2": 5000}])
+            poucos = (await c.call_tool("estimar_valor", {"logradouro": "R SE", "numero": 10, "area_iptu_m2": 500,
+                                                          "segmento": "sala_condominio"})).structured_content
+            self.assertEqual(poucos["status"], "amostra_insuficiente")
+            self.assertEqual(len(poucos["tentativas"]), 4)
 
     def test_particao_ausente(self):
         (self.pasta / "itbi_2025.parquet").unlink()

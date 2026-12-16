@@ -202,6 +202,8 @@ BAIRRO_NORM = {
 }
 
 # Dropped before enrich() — not used to derive anything downstream.
+# valor_venal_prop and base_calculo follow from what is kept (venal ×
+# proporção; the larger of that and the declared value).
 DROP_COLS = [
     "referencia",
     "cartorio",
@@ -209,20 +211,13 @@ DROP_COLS = [
     "situacao_sql",
     "testada",
     "acc",
-    "valor_venal",
     "valor_venal_prop",
     "base_calculo",
-    "valor_financiado",
-    "fracao_ideal",
-    "padrao",
-    "desc_padrao",
-    "desc_uso",
 ]
 
-# Dropped after enrich() — needed there (uso → segmento; area_construida /
-# area_terreno → area_m2; bairro_raw → bairro) but not queried by the dashboard
-# as raw columns, so no reason to ship them in the parquet.
-POST_ENRICH_DROP_COLS = ["uso", "bairro_raw", "area_construida", "area_terreno"]
+# Dropped after enrich() — needed there (area_construida / area_terreno →
+# area_m2; bairro_raw → bairro) but area_m2 already carries them.
+POST_ENRICH_DROP_COLS = ["bairro_raw", "area_construida", "area_terreno"]
 
 
 def clean_cep(s: pd.Series) -> pd.Series:
@@ -232,12 +227,34 @@ def clean_cep(s: pd.Series) -> pd.Series:
     return s.where(valid, other=pd.NA)
 
 
+def _numero_br(v):
+    """
+    One cell → float. Sheets are read with dtype=object, so a cell is either
+    a number Excel stored as such (573915.07 — keep it) or text in Brazilian
+    format ("573.915,07", "1.234"). Stripping dots from a float's str() is
+    what once turned R$ 573.915,07 into R$ 57.391.507.
+    """
+    if v is None or isinstance(v, bool):
+        return np.nan
+    if isinstance(v, (int, float, np.integer, np.floating)):
+        return float(v)
+    t = re.sub(r"[^\d,.\-]", "", str(v))
+    if not t:
+        return np.nan
+    if "," in t:  # 1.234,56
+        t = t.replace(".", "").replace(",", ".")
+    elif t.count(".") > 1 or re.fullmatch(r"-?\d{1,3}\.\d{3}", t):  # 1.234.567 / 1.234
+        t = t.replace(".", "")
+    try:
+        return float(t)
+    except ValueError:
+        return np.nan
+
+
 def to_numeric(s: pd.Series) -> pd.Series:
     if pd.api.types.is_numeric_dtype(s):
         return pd.to_numeric(s, errors="coerce")
-    s = s.astype(str).str.replace(r"[^\d,.\-]", "", regex=True)
-    s = s.str.replace(".", "", regex=False).str.replace(",", ".", regex=False)
-    return pd.to_numeric(s, errors="coerce")
+    return pd.to_numeric(s.map(_numero_br), errors="coerce")
 
 
 def clean_bairro(s: pd.Series) -> pd.Series:
@@ -262,23 +279,13 @@ def map_segmento(uso: pd.Series) -> pd.Series:
 
 def normalize_proporcao_pct(proporcao: pd.Series) -> pd.Series:
     """
-    Map raw proporcao into a 0–100 percentage when possible.
-    - (0, 1]      → treat as fraction → ×100
-    - (1, 100]    → already percent
-    - (100, 10000] → percent ×100 (common for fractional shares, e.g. 3333 = 1/3) → ÷100
-    - else        → NA (noise / unknown scale)
+    "Proporção Transmitida (%)" is a percentage in every year's sheet (100 =
+    the whole property, 0.01 = 0.01%): 100 × venal proporcional / venal
+    matches it on every row checked (2008, 2016, 2021, 2025). Out of
+    (0, 100] → NA.
     """
-    p = pd.to_numeric(proporcao, errors="coerce")
-    out = pd.Series(np.nan, index=p.index, dtype="float64")
-    frac = (p > 0) & (p <= 1)
-    pct = (p > 1) & (p <= 100)
-    scaled = (p > 100) & (p <= 10_000)
-    out = out.mask(frac, p * 100.0)
-    out = out.mask(pct, p)
-    out = out.mask(scaled, p / 100.0)
-    # exact 100 already covered by pct; keep 100
-    out = out.mask(p == 100, 100.0)
-    return out
+    p = pd.to_numeric(proporcao, errors="coerce").astype("float64")
+    return p.where((p > 0) & (p <= 100))
 
 
 def area_band_ok(segmento: pd.Series, area: pd.Series) -> pd.Series:
@@ -645,6 +652,17 @@ def main():
     for c in bool_cols:
         if c in full.columns:
             full[c] = full[c].astype("boolean")
+
+    # Guide fields (valor venal de referência, valor financiado, fração ideal,
+    # uso/padrão do IPTU): whole reais and small ints keep them ~25% of the
+    # file instead of ~35%.
+    for c in ["valor_venal", "valor_financiado"]:
+        full[c] = full[c].round().astype("Int64")
+    for c in ["uso", "padrao"]:
+        full[c] = full[c].round().astype("Int16")
+    full["fracao_ideal"] = full["fracao_ideal"].astype("float32")
+    for c in ["desc_uso", "desc_padrao"]:
+        full[c] = full[c].astype("string")
 
     write_partitions(full, args.out_dir)
     manifest = build_manifest(args.out_dir)
