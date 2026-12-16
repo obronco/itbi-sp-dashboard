@@ -12,10 +12,15 @@ const INATIVIDADE_MS = 5 * 60 * 1000;
 
 export class ItbiContainer extends DurableObject<Env> {
   private pronto?: Promise<void>;
+  private imagemConferida?: Promise<void>;
 
   async fetch(request: Request): Promise<Response> {
     const container = this.ctx.container;
     if (!container) return new Response("Contêiner não configurado.", { status: 500 });
+    // A deploy restarts this object but not a container that is still awake: it would keep serving
+    // the old image until it sleeps. Check once per object start and replace a stale container.
+    this.imagemConferida ??= this.substituirSeAntigo(container);
+    await this.imagemConferida;
     if (!container.running) {
       this.pronto = undefined;
       container.start({ image: container.images.base, instance: "basic", enableInternet: false });
@@ -30,6 +35,16 @@ export class ItbiContainer extends DurableObject<Env> {
     // The container port only speaks plain HTTP; the hop is already private to Cloudflare.
     const { pathname, search } = new URL(request.url);
     return container.getTcpPort(PORTA).fetch(new Request(`http://container${pathname}${search}`, request));
+  }
+
+  private async substituirSeAntigo(container: Container): Promise<void> {
+    if (!container.running) return;
+    const info = await container.inspect();
+    console.log(JSON.stringify({ imagem_em_execucao: info?.image, imagem_atual: container.images.base }));
+    if (info && info.image !== container.images.base) {
+      this.pronto = undefined;
+      await container.destroy();
+    }
   }
 }
 
