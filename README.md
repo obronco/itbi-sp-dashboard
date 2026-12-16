@@ -166,6 +166,8 @@ cd cloudflare && npm ci && npx wrangler deploy
 
 The workflow also runs automatically on the 5th of every month (shortly after the municipal monthly release).
 
+The last step, `scripts/smoke_deploy.py`, checks that `/health`, one MCP call and `parquet/manifest.json` serve the edition just built (waiting up to 5 minutes for the container), and fails the run otherwise.
+
 The Prefeitura's server often refuses GitHub-hosted runners. A year the run cannot download comes from a copy built by the current pipeline: `manifest.json` carries `pipeline`, a hash of `download_itbi.py` and `preprocess_itbi.py`. The live site's copy is used when it is current; otherwise the `dados` release, which holds an edition built on another machine; if neither matches, the live copy stays, with a warning. After changing the pipeline while runners are blocked, rebuild locally and refresh the release:
 
 ```bash

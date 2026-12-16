@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""
+Post-deploy check of https://re.cernum.ia.br against the edition this run built.
+
+1. /health serves the same edition as site/parquet/manifest.json (waits for
+   the container to start and for a container on the previous image to be
+   replaced).
+2. A real MCP call (resumir_transacoes) returns rows for that edition.
+3. The published manifest.json is this edition, and a year file downloads.
+4. An edition assembled with files from an older pipeline ("misto") is
+   flagged as a warning in the run summary.
+
+Exits 1 on any failure, so the run turns red and GitHub notifies.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+# Cloudflare refuses urllib's default User-Agent.
+HEADERS = {"User-Agent": "itbi-deploy-smoke"}
+
+
+def pedir(url: str, corpo: dict | None = None, metodo: str | None = None, timeout: float = 60):
+    dados = json.dumps(corpo).encode() if corpo is not None else None
+    cabecalhos = dict(HEADERS)
+    if corpo is not None:
+        cabecalhos.update({"Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+    req = urllib.request.Request(url, data=dados, headers=cabecalhos, method=metodo)
+    with urllib.request.urlopen(req, timeout=timeout) as resposta:
+        return resposta.status, resposta.read()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--base", default="https://re.cernum.ia.br")
+    ap.add_argument("--manifest", type=Path, default=ROOT / "site" / "parquet" / "manifest.json")
+    ap.add_argument("--espera", type=float, default=300, help="seconds to wait for /health to serve the edition")
+    args = ap.parse_args()
+    base = args.base.rstrip("/")
+    manifest = json.loads(args.manifest.read_text())
+    edicao = manifest["generated"]
+    print(f"expected edition {edicao}")
+
+    # 1. Health, until the new container serves this edition
+    limite = time.monotonic() + args.espera
+    visto = None
+    while True:
+        try:
+            _, corpo = pedir(f"{base}/health", timeout=30)
+            visto = json.loads(corpo).get("edicao")
+            if visto == edicao:
+                break
+        except Exception as erro:  # cold start, container being replaced
+            visto = f"erro: {erro}"
+        if time.monotonic() > limite:
+            print(f"::error::/health did not serve edition {edicao} within {args.espera:g} s (last: {visto})")
+            return 1
+        time.sleep(10)
+    print("health ok")
+
+    # 2. One real tool call
+    ano = manifest["max_ano_mes_pag"][:4]
+    _, corpo = pedir(f"{base}/mcp", {
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "resumir_transacoes",
+                   "arguments": {"referencia": "pagamento", "de": f"{ano}-01", "ate": f"{ano}-12"}},
+    })
+    resposta = json.loads(corpo)
+    resultado = resposta.get("result") or {}
+    conteudo = resultado.get("structuredContent") or json.loads(resultado.get("content", [{}])[0].get("text", "{}"))
+    linhas = conteudo.get("resultados") or [{}]
+    if resultado.get("isError") or conteudo.get("edicao") != edicao or not linhas[0].get("transacoes"):
+        print(f"::error::MCP call failed or served another edition: {json.dumps(resposta)[:500]}")
+        return 1
+    print(f"mcp ok ({linhas[0]['transacoes']:,} DTIs paid in {ano})")
+
+    # 3. Static files
+    _, corpo = pedir(f"{base}/parquet/manifest.json")
+    publicado = json.loads(corpo)
+    if publicado.get("generated") != edicao:
+        print(f"::error::published manifest.json is edition {publicado.get('generated')}, expected {edicao}")
+        return 1
+    arquivo = manifest["years"][0]["file"]
+    status, _ = pedir(f"{base}/parquet/{arquivo}", metodo="HEAD")
+    if status != 200:
+        print(f"::error::{arquivo} answered HTTP {status}")
+        return 1
+    print(f"files ok ({arquivo})")
+
+    # 4. Data provenance
+    if manifest.get("pipeline") == "misto":
+        print("::warning::Live edition mixes years from an older pipeline: the Prefeitura blocked the download. "
+              "Rebuild locally and refresh the dados release (README, Deploy).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

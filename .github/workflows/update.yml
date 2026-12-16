@@ -208,3 +208,9 @@ jobs:
           npm ci
           npm run check
           npx wrangler deploy
+
+      # The live site and MCP serve the edition just built: /health, one tool
+      # call, manifest.json and a year file. Red run (and GitHub's e-mail) on
+      # failure; a warning when the edition mixes in older-pipeline years.
+      - name: Smoke test the deploy
+        run: python scripts/smoke_deploy.py
