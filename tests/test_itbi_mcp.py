@@ -1,3 +1,4 @@
+import ast
 import asyncio
 import json
 import socket
@@ -11,7 +12,8 @@ from urllib.request import urlopen
 import duckdb
 from mcp.client import Client
 
-from scripts.itbi_mcp import Limites, criar_servidor, por_extenso, variantes_logradouro
+from scripts.itbi_mcp import (FAIXAS_AREA_SEGMENTO, Limites, criar_servidor, por_extenso,
+                               variantes_logradouro)
 
 
 class ConsultasITBI(unittest.IsolatedAsyncioTestCase):
@@ -28,8 +30,9 @@ class ConsultasITBI(unittest.IsolatedAsyncioTestCase):
                     (NULL, NULL, 150000, NULL, false, false)
                 ) t(sql, data_transacao, valor_transacao, preco_m2, is_compra_venda, mercado_ok)
                 CROSS JOIN (SELECT '2025-01' AS ano_mes_pag, 'apt_condominio' AS segmento,
-                    '01000000' AS cep, 'R SÉ' AS logradouro, 10 AS numero, NULL AS complemento,
-                    50 AS area_m2, 'Exemplo' AS natureza)) TO ? (FORMAT PARQUET)
+                    '01000000' AS cep, 'R SÉ' AS logradouro, 10 AS numero, 'AP 1 BL 3' AS complemento,
+                    50 AS area_m2, 'Exemplo' AS natureza, 100.0 AS proporcao_pct, true AS is_transferencia_total,
+                    true AS area_util_ok, NULL::VARCHAR AS tipo_financiamento)) TO ? (FORMAT PARQUET)
             """, [str(arquivo)])
         (self.pasta / "ipca.json").write_text(json.dumps({
             "base": "2025-01", "factors": {"2024-12": 2.0, "2025-01": 1.0},
@@ -42,8 +45,8 @@ class ConsultasITBI(unittest.IsolatedAsyncioTestCase):
 
     async def test_transacao_antes_do_ano_de_pagamento(self):
         async with Client(self.server) as c:
-            args = {"filtros": {"de": "2024-12", "ate": "2024-12", "distrito": "Sé",
-                                "logradouro": "se", "somente_mercado": True}}
+            args = {"de": "2024-12", "ate": "2024-12", "distrito": "Sé", "logradouro_contem": "se",
+                    "somente_mercado": True}
             res = await c.call_tool("resumir_transacoes", args)
             self.assertEqual(res.structured_content["resultados"][0], {
                 "transacoes_com_valor": 1, "p25_valor_brl": 100000, "p75_valor_brl": 100000,
@@ -51,14 +54,14 @@ class ConsultasITBI(unittest.IsolatedAsyncioTestCase):
                 "transacoes": 1, "valor_total_brl": 100000, "valor_mediano_brl": 100000,
                 "transacoes_com_preco_m2": 1, "mediana_brl_m2": 2000,
             })
-            args["filtros"]["referencia"] = "pagamento"
+            args["referencia"] = "pagamento"
             vazio = await c.call_tool("resumir_transacoes", args)
             self.assertEqual(vazio.structured_content["resultados"][0]["transacoes"], 0)
             self.assertIsNone(vazio.structured_content["resultados"][0]["mediana_brl_m2"])
 
     async def test_contagens_e_limites(self):
         async with Client(self.server) as c:
-            args = {"agrupar_por": "mes", "filtros": {"referencia": "pagamento", "somente_compra_venda": True}}
+            args = {"agrupar_por": "mes", "referencia": "pagamento", "somente_compra_venda": True}
             res = await c.call_tool("resumir_transacoes", args)
             self.assertEqual(res.structured_content["resultados"], [{
                 "transacoes_com_valor": 2, "p25_valor_brl": 125000, "p75_valor_brl": 175000,
@@ -70,16 +73,14 @@ class ConsultasITBI(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(res.structured_content["ha_mais"])
             self.assertEqual([r["data_transacao"] for r in res.structured_content["registros"]], ["2025-01-02"])
             self.assertTrue((await c.call_tool("listar_transacoes", {"limite": 101})).is_error)
-            self.assertTrue((await c.call_tool("resumir_transacoes", {
-                "filtros": {"de": "2025-02", "ate": "2025-01"},
-            })).is_error)
+            self.assertTrue((await c.call_tool("resumir_transacoes", {"de": "2025-02", "ate": "2025-01"})).is_error)
 
     async def test_ipca_cruzamento_e_paginas(self):
-        filtros = {"cep": "01000-000", "predio": {"logradouro": "R Se", "numero": 10},
+        filtros = {"cep": "01000-000", "logradouro": "R Se", "numero": 10,
                    "moeda": "ipca", "referencia": "pagamento", "area_min_m2": 50, "area_max_m2": 50}
         async with Client(self.server) as c:
             res = await c.call_tool("resumir_transacoes", {
-                "filtros": filtros, "agrupar_por": "trimestre", "segunda_dimensao": "faixa_area",
+                **filtros, "agrupar_por": "trimestre", "segunda_dimensao": "faixa_area",
             })
             linha, = res.structured_content["resultados"]
             self.assertEqual((linha["grupo"], linha["grupo_2"]), ("2025-T1", "40–<60"))
@@ -89,7 +90,7 @@ class ConsultasITBI(unittest.IsolatedAsyncioTestCase):
             inicio = 0
             while inicio is not None:
                 page = (await c.call_tool("listar_transacoes", {
-                    "filtros": filtros, "limite": 1, "deslocamento": inicio,
+                    **filtros, "limite": 1, "deslocamento": inicio,
                 })).structured_content
                 self.assertEqual(page["base_ipca"], "2025-01")
                 registros.extend(page["registros"])
@@ -98,18 +99,18 @@ class ConsultasITBI(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([r["valor_brl"] for r in registros], [200000, 200000, None])
 
     async def test_centro_independente_do_recorte(self):
-        filtros = {"centro": {"cep": "01000000"}, "raio_m": 1, "de": "2024-12", "ate": "2024-12"}
+        filtros = {"centro_cep": "01000000", "raio_m": 1, "de": "2024-12", "ate": "2024-12"}
         async with Client(self.server) as c:
             for nome in ("listar_transacoes", "resumir_transacoes"):
-                res = (await c.call_tool(nome, {"filtros": filtros})).structured_content
+                res = (await c.call_tool(nome, filtros)).structured_content
                 self.assertEqual(res["status"], "centro_ambiguo")
                 self.assertEqual(len(res["alternativas"]), 2)
-            filtros["centro"] = {"quadra": "001002"}
-            res = (await c.call_tool("listar_transacoes", {"filtros": filtros})).structured_content
+            filtros = {**filtros, "centro_cep": None, "centro_quadra": "001002"}
+            res = (await c.call_tool("listar_transacoes", filtros)).structured_content
             registro, = res["registros"]
             self.assertEqual(registro["distancia_quadra_m"], 0)
-            filtros["centro"] = {"quadra": "000000"}
-            res = (await c.call_tool("resumir_transacoes", {"filtros": filtros})).structured_content
+            filtros["centro_quadra"] = "000000"
+            res = (await c.call_tool("resumir_transacoes", filtros)).structured_content
             self.assertEqual(res["status"], "centro_ausente")
 
     async def test_morador_com_poucos_comparaveis(self):
@@ -146,7 +147,7 @@ class ConsultasITBI(unittest.IsolatedAsyncioTestCase):
             self.fail("Servidor HTTP não respondeu.")
         self.assertEqual(saude, {"status": "ok", "edicao": "2025-02-10", "ultimo_mes_pagamento": "2025-01"})
         async with Client(base + "/mcp") as c:
-            res = await c.call_tool("resumir_transacoes", {"filtros": {"somente_compra_venda": True}})
+            res = await c.call_tool("resumir_transacoes", {"somente_compra_venda": True})
             self.assertEqual(res.structured_content["resultados"][0]["transacoes"], 2)
             prompt = await c.get_prompt("meu_apartamento", {"logradouro": "R Sé", "numero": "10"})
             self.assertIn("ultimas_vendas_nominais", prompt.messages[0].content.text)
@@ -177,7 +178,7 @@ class ConsultasITBI(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(nada["status"], "nao_encontrado")
             vazio = await c.call_tool("buscar_logradouro", {})
             self.assertTrue(vazio.is_error)
-            dica = await c.call_tool("listar_transacoes", {"filtros": {"predio": {"logradouro": "R SE", "numero": 11}}})
+            dica = await c.call_tool("listar_transacoes", {"logradouro": "R SEE", "numero": 10})
             self.assertIn("buscar_logradouro", dica.structured_content["dica"])
 
     def test_variantes_logradouro(self):
@@ -204,6 +205,85 @@ class ConsultasITBI(unittest.IsolatedAsyncioTestCase):
         antes = banco.stat().st_mtime_ns
         criar_servidor(self.pasta)
         self.assertNotEqual(banco.stat().st_mtime_ns, antes)
+
+    async def test_esquema_plano(self):
+        async with Client(self.server) as c:
+            for ferramenta in (await c.list_tools()).tools:
+                esquema = json.dumps(ferramenta.input_schema)
+                self.assertNotIn("$ref", esquema, ferramenta.name)
+                self.assertNotIn("$defs", esquema, ferramenta.name)
+            listar = next(t for t in (await c.list_tools()).tools if t.name == "listar_transacoes")
+            self.assertIn("raio_m", listar.input_schema["properties"])
+            self.assertIn("Grafia cadastral", listar.input_schema["properties"]["logradouro"]["description"])
+
+    def test_faixas_iguais_ao_pipeline(self):
+        arvore = ast.parse((Path(__file__).resolve().parents[1] / "scripts" / "preprocess_itbi.py").read_text())
+        faixas = next(ast.literal_eval(n.value) for n in arvore.body if isinstance(n, ast.Assign)
+                      and any(getattr(alvo, "id", None) == "AREA_BANDS" for alvo in n.targets))
+        self.assertEqual(FAIXAS_AREA_SEGMENTO, faixas)
+
+    async def test_marcas_formato_e_filtros_novos(self):
+        pasta = self.pasta / "predio"
+        pasta.mkdir()
+        arquivo = pasta / "itbi_2025.parquet"
+        with duckdb.connect() as db:
+            # Six market sales at ~R$ 5.000/m² in block 001002, one at 20x the median (bulk sale),
+            # one partial transfer and one non-sale.
+            db.execute("""
+                COPY (SELECT '00100200' || lpad(i::VARCHAR, 3, '0') AS sql,
+                    DATE '2025-01-01' + i::INTEGER AS data_transacao, v AS valor_transacao,
+                    v / 50.0 AS preco_m2, cv AS is_compra_venda, m AS mercado_ok,
+                    p AS proporcao_pct, p BETWEEN 99 AND 101 AS is_transferencia_total, true AS area_util_ok,
+                    '2025-02' AS ano_mes_pag, 'apt_condominio' AS segmento, '01000000' AS cep,
+                    'R SÉ' AS logradouro, 10 AS numero, c AS complemento, 50.0 AS area_m2,
+                    nat AS natureza, NULL::VARCHAR AS tipo_financiamento
+                FROM (VALUES
+                    (1, 250000, true, true, 100, 'AP 11 BL 1', '1.Compra e venda'),
+                    (2, 245000, true, true, 100, 'AP 12 BL 1', '1.Compra e venda'),
+                    (3, 255000, true, true, 100, 'AP 21 BL 3', '1.Compra e venda'),
+                    (4, 260000, true, true, 100, 'AP 22 BL 3', '1.Compra e venda'),
+                    (5, 240000, true, true, 100, 'AP 31 BL 3', '1.Compra e venda'),
+                    (6, 5000000, true, true, 100, 'AP 32 BL 3', '1.Compra e venda'),
+                    (7, 120000, true, false, 50, 'AP 41 BL 3', '1.Compra e venda'),
+                    (8, 250000, false, false, 100, 'AP 42 BL 3', '4.Arrematação (em leilão ou hasta pública)')
+                ) t(i, v, cv, m, p, c, nat)) TO ? (FORMAT PARQUET)
+            """, [str(arquivo)])
+        (pasta / "manifest.json").write_text(json.dumps({
+            "generated": "2025-03-01", "max_data_transacao": "2025-01-09", "max_ano_mes_pag": "2025-02",
+            "years": [{"year": 2025, "file": arquivo.name, "rows": 8, "bytes": arquivo.stat().st_size}],
+        }))
+        async with Client(criar_servidor(pasta), raise_exceptions=False) as c:
+            todos = (await c.call_tool("listar_transacoes", {"limite": 100, "ordenar_por": "antigas"})).structured_content
+            por_ap = {r["complemento"]: r for r in todos["registros"]}
+            self.assertNotIn("filtros", todos)
+            self.assertNotIn("anos_pagamento_disponiveis", todos)
+            self.assertEqual(por_ap["AP 11 BL 1"]["sql"], "00100200001")
+            self.assertIs(por_ap["AP 11 BL 1"]["atipico"], False)
+            self.assertEqual((por_ap["AP 32 BL 3"]["atipico"], por_ap["AP 32 BL 3"]["razao_mediana_quadra"]), (True, 19.8))
+            self.assertEqual(por_ap["AP 41 BL 3"]["motivos_exclusao"], ["transferencia_parcial"])
+            self.assertEqual(por_ap["AP 41 BL 3"]["proporcao_pct"], 50)
+            self.assertEqual(por_ap["AP 42 BL 3"]["motivos_exclusao"], ["nao_compra_venda"])
+            self.assertEqual(por_ap["AP 42 BL 3"]["base_area"], "area_construida_iptu")
+
+            sem_atipicos = (await c.call_tool("resumir_transacoes", {"somente_mercado": True, "excluir_atipicos": True})).structured_content
+            self.assertEqual(sem_atipicos["resultados"][0]["transacoes"], 5)
+            bloco3 = (await c.call_tool("listar_transacoes", {"complemento_contem": "bl 3", "natureza": ["arremata"],
+                                                              "campos": ["complemento"]})).structured_content
+            self.assertEqual(bloco3["registros"], [{"complemento": "AP 42 BL 3"}])
+            unidade = (await c.call_tool("listar_transacoes", {"sql": "001.002.0000-3", "campos": ["complemento"]})).structured_content
+            self.assertEqual(unidade["registros"], [{"complemento": "AP 21 BL 3"}])
+            caros = (await c.call_tool("listar_transacoes", {"ordenar_por": "maior_valor", "limite": 2, "formato": "csv",
+                                                             "campos": ["complemento", "valor_brl", "atipico", "motivos_exclusao"]})).structured_content
+            self.assertEqual(caros["csv"], "complemento,valor_brl,atipico,motivos_exclusao\n"
+                                           "AP 32 BL 3,5000000,true,\nAP 22 BL 3,260000,false,\n")
+            self.assertNotIn("registros", caros)
+            self.assertTrue(caros["ha_mais"])
+            proximas = await c.call_tool("listar_transacoes", {"ordenar_por": "mais_proximas"})
+            self.assertIn("busca por raio", proximas.content[0].text)
+            descricao = (await c.call_tool("descrever_base", {})).structured_content
+            self.assertIn("150.000", descricao["mercado_ok"]["regra"])
+            self.assertEqual(descricao["limites"]["requisicoes_por_minuto_por_ip"], 60)
+            self.assertEqual(descricao["naturezas"]["1.Compra e venda"], 7)
 
     def test_particao_ausente(self):
         (self.pasta / "itbi_2025.parquet").unlink()

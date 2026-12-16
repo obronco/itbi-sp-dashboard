@@ -95,7 +95,9 @@ Conecte o cliente a `https://re.cernum.ia.br/mcp`.
 | Como a minha rua aparece nos registros? | `buscar_logradouro` com o que a pessoa digitou (`"rua 25 de janeiro"`, `"R. Dr. Arnaldo"`, `"oscar fraire"`) e, se souber, o número do prédio, o CEP ou o distrito. Devolve a grafia cadastral, quantos negócios há na rua e no número, distritos e CEPs. Só com o CEP, lista as ruas desse CEP. |
 | Quantas compras e vendas tiveram ITBI pago por distrito em 2025? | `resumir_transacoes` com `agrupar_por="distrito"`, referência `pagamento`, meses de `2025-01` a `2025-12` e `somente_compra_venda=true`. |
 | Qual foi a mediana do m² nas vendas integrais de apartamentos em Pinheiros em 2025? | `resumir_transacoes` com referência `transacao`, o mesmo intervalo, distrito `Pinheiros`, segmento `apt_condominio` e `somente_mercado=true`. O resultado inclui quantas DTIs têm preço por m² válido. |
-| Quais foram as últimas transações na Rua Direita, no distrito da Sé? | `listar_transacoes` com `logradouro="Direita"` e `distrito="Sé"`. O campo `limite` aceita de 1 a 100 registros, e `ha_mais` indica se há outros. |
+| Quais foram as últimas transações na Rua Direita, no distrito da Sé? | `listar_transacoes` com `logradouro_contem="Direita"` e `distrito="Sé"`. O campo `limite` aceita de 1 a 100 registros, e `ha_mais` indica se há outros. |
+| Quais vendas do bloco 3 saíram fora da curva? | `listar_transacoes` com `logradouro` e `numero` do prédio, `complemento_contem="BL 3"` e `ordenar_por="maior_brl_m2"`. Cada registro traz o SQL da unidade, a proporção transmitida, `mercado_ok` com os motivos de exclusão e `atipico` com a razão contra a mediana do prédio. |
+| Quantas vezes a mesma unidade foi vendida? | `listar_transacoes` com `sql` (o cadastro do IPTU de um registro anterior) e `ordenar_por="antigas"`. |
 
 ### Base completa para download
 
@@ -119,32 +121,32 @@ WHERE mercado_ok GROUP BY 1;
 
 Em clientes com suporte a prompts MCP, selecione `meu_apartamento` e informe o logradouro cadastral e o número do prédio. O agente recebe até cinco compras e vendas de apartamentos no endereço, ordenadas pela data da transação, com a metragem do IPTU e o valor declarado na ocasião.
 
-Se você também informar `area_iptu_m2` (a área construída no IPTU), o agente recebe uma referência de preço baseada em apartamentos do prédio com metragem até 10% maior ou menor. A consulta usa compras e vendas integrais com preço por m² válido nos 24 meses até o último mês de pagamento publicado. Com pelo menos cinco preços válidos, multiplica a área informada pelos percentis 25, 50 e 75 do preço por m². A referência usa reais do mês-base do IPCA quando o índice está disponível. O histórico continua disponível mesmo quando há poucos comparáveis ou quando o morador só conhece a área privativa.
+Se você também informar `area_iptu_m2` (a área construída no IPTU), o agente recebe uma referência de preço baseada em apartamentos do prédio com metragem até 10% maior ou menor. A consulta usa compras e vendas de mercado, sem atípicas, nos 24 meses até o último mês de pagamento publicado. Com pelo menos cinco preços válidos, multiplica a área informada pelos percentis 25, 50 e 75 do preço por m². A referência usa reais do mês-base do IPCA quando o índice está disponível. O histórico continua disponível mesmo quando há poucos comparáveis ou quando o morador só conhece a área privativa.
 
 ### Comparar um prédio com o entorno
 
-Para resumir compras e vendas integrais de apartamentos de 60 a 90 m² em um prédio, passe estes argumentos a `resumir_transacoes`. A seleção de mercado usa a área do IPTU e exige preço por m² válido.
+Os filtros são argumentos diretos de `resumir_transacoes` e `listar_transacoes`, sem objetos aninhados. Para resumir compras e vendas integrais de apartamentos de 60 a 90 m² em um prédio, sem vendas atípicas:
 
 ```json
 {
-  "filtros": {
-    "predio": {"logradouro": "R VINTE E CINCO DE JANEIRO", "numero": 102},
-    "segmento": "apt_condominio", "somente_mercado": true,
-    "area_min_m2": 60, "area_max_m2": 90,
-    "de": "2024-10", "ate": "2026-09"
-  }
+  "logradouro": "R VINTE E CINCO DE JANEIRO", "numero": 102,
+  "segmento": "apt_condominio", "somente_mercado": true, "excluir_atipicos": true,
+  "area_min_m2": 60, "area_max_m2": 90,
+  "de": "2024-10", "ate": "2026-09"
 }
 ```
 
-Na segunda chamada, substitua `predio` por `centro` com o mesmo endereço e acrescente `"raio_m": 500`. O raio inclui a quadra do prédio e mede distâncias entre centroides. Se a rua ou o CEP do centro identificar várias ruas ou quadras, o servidor devolve alternativas. Escolha uma delas com `centro.quadra` e repita a consulta. Um CEP diretamente em `filtros.cep` restringe os negócios àquele CEP. Em `centro.cep`, ele localiza a origem da busca por raio.
+`logradouro` é a grafia cadastral exata (de `buscar_logradouro`); para um trecho do nome, use `logradouro_contem`. Na segunda chamada, troque `logradouro` e `numero` por `centro_logradouro` e `centro_numero` com o mesmo endereço e acrescente `"raio_m": 500`. O raio inclui a quadra do prédio e mede distâncias entre centroides. Se o centro identificar várias ruas ou quadras, o servidor devolve alternativas; escolha uma com `centro_quadra` e repita. `cep` restringe os negócios àquele CEP; `centro_cep` localiza a origem da busca por raio.
 
-Use os mesmos filtros em `listar_transacoes` para conferir as vendas. Enquanto `ha_mais` for verdadeiro, envie `proximo_deslocamento` como `deslocamento` na página seguinte e mantenha os filtros e a edição da base.
+Use os mesmos argumentos em `listar_transacoes` para conferir as vendas. `ordenar_por` aceita `recentes`, `antigas`, `maior_valor`, `menor_valor`, `maior_brl_m2`, `menor_brl_m2`, `maior_area`, `menor_area` e, numa busca por raio, `mais_proximas`. `campos` escolhe as colunas e `formato="csv"` devolve uma tabela compacta: 100 registros de um prédio ocupam ~34 mil caracteres em JSON com todas as colunas, ~14 mil em CSV e ~3 mil em CSV com cinco colunas. Enquanto `ha_mais` for verdadeiro, envie `proximo_deslocamento` como `deslocamento` na página seguinte.
+
+`mercado_ok` exige compra e venda, transferência de 99% a 101%, área do IPTU na faixa do segmento e R$/m² entre 100 e 150.000; `motivos_exclusao` diz o que faltou. `atipico` marca R$/m² corrigido pelo IPCA fora de ⅓× a 3× a mediana das vendas de mercado da mesma quadra fiscal e segmento (com ao menos 5 vendas), a mesma regra do Explorer. As regras completas e as faixas de área estão em `descrever_base`.
 
 ### Comparar distritos e períodos
 
 Para obter a série trimestral de apartamentos por distrito, use `agrupar_por="trimestre"` e `segunda_dimensao="distrito"`. Para obter a referência municipal, repita a chamada apenas com `agrupar_por="trimestre"` e sem filtro geográfico. Cada linha contém a contagem, a soma dos valores, a mediana e os percentis 25 e 75 em reais e em reais por m². As contagens de valores e preços por m² válidos identificam a amostra de cada medida. A dimensão `faixa_area` permite comparar imóveis por metragem usando os intervalos publicados por `descrever_base`.
 
-Os valores são nominais por padrão. Com `filtros.moeda="ipca"`, o servidor aplica o fator do mês da transação antes de calcular as estatísticas, mesmo quando o agrupamento usa a data de pagamento. A resposta informa o mês-base. Registros sem fator contam no número de DTIs e têm valor corrigido nulo. A listagem também conserva o valor nominal declarado.
+Os valores são nominais por padrão. Com `moeda="ipca"`, o servidor aplica o índice do mês da transação antes de calcular as estatísticas, mesmo quando o agrupamento usa a data de pagamento. A resposta informa o mês-base. Registros sem índice contam no número de DTIs e têm valor corrigido nulo. A listagem também conserva o valor nominal declarado.
 
 O período é inclusivo e usa a data da transação por padrão. Sem filtros, o servidor consulta todas as DTIs processadas nos anos do manifesto local. Os resultados incluem negócios atípicos. O preço por m² usa a área construída do IPTU ou a área do terreno para terrenos. Como o pagamento pode ocorrer meses depois da transação, a contagem de negócios recentes pode crescer nas próximas edições.
 
