@@ -216,6 +216,15 @@ class ConsultasITBI(unittest.IsolatedAsyncioTestCase):
             self.assertIn("raio_m", listar.input_schema["properties"])
             self.assertIn("Grafia cadastral", listar.input_schema["properties"]["logradouro"]["description"])
 
+    async def test_argumento_desconhecido(self):
+        async with Client(self.server, raise_exceptions=False) as c:
+            antigo = await c.call_tool("resumir_transacoes", {"filtros": {"distrito": "Sé"}})
+            self.assertTrue(antigo.is_error)
+            self.assertIn("filtros", antigo.content[0].text)
+            for ferramenta in (await c.list_tools()).tools:
+                self.assertIs(ferramenta.input_schema.get("additionalProperties"), False, ferramenta.name)
+            self.assertFalse((await c.call_tool("descrever_base", {})).is_error)
+
     def test_faixas_iguais_ao_pipeline(self):
         arvore = ast.parse((Path(__file__).resolve().parents[1] / "scripts" / "preprocess_itbi.py").read_text())
         faixas = next(ast.literal_eval(n.value) for n in arvore.body if isinstance(n, ast.Assign)

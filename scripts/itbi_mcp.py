@@ -835,6 +835,15 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites(), url_publica: st
             "Cite a fonte e o último mês de pagamento. Dados da consulta:\n" + json.dumps(dados, ensure_ascii=False)
         )
 
+    # The SDK drops unknown arguments silently: a call still sending the old nested "filtros" got an
+    # unfiltered answer for the whole city. Reject them, in validation and in the published schema.
+    # (Private registry, pinned by mcp<3 and guarded by test_argumento_desconhecido.)
+    for ferramenta in servidor._tool_manager.list_tools():
+        base = ferramenta.fn_metadata.arg_model
+        ferramenta.fn_metadata.arg_model = type(base.__name__, (base,), {
+            "model_config": ConfigDict(**base.model_config, extra="forbid")})
+        ferramenta.parameters = {**ferramenta.parameters, "additionalProperties": False}
+
     @servidor.custom_route("/health", methods=["GET"])
     async def saude(_: Request) -> JSONResponse:
         """Verificação de vida do transporte HTTP, com a edição servida."""
