@@ -11,7 +11,7 @@ from urllib.request import urlopen
 import duckdb
 from mcp.client import Client
 
-from scripts.itbi_mcp import criar_servidor
+from scripts.itbi_mcp import Limites, criar_servidor
 
 
 class ConsultasITBI(unittest.IsolatedAsyncioTestCase):
@@ -150,6 +150,17 @@ class ConsultasITBI(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res.structured_content["resultados"][0]["transacoes"], 2)
             prompt = await c.get_prompt("meu_apartamento", {"logradouro": "R Sé", "numero": "10"})
             self.assertIn("ultimas_vendas_nominais", prompt.messages[0].content.text)
+
+    async def test_limite_de_grupos(self):
+        async with Client(criar_servidor(self.pasta, Limites(max_grupos=1)), raise_exceptions=False) as c:
+            grande = await c.call_tool("resumir_transacoes", {"agrupar_por": "mes"})
+            self.assertEqual(grande.structured_content["status"], "resultado_grande")
+            self.assertNotIn("resultados", grande.structured_content)
+            cruzamento = await c.call_tool("resumir_transacoes", {"agrupar_por": "mes", "segunda_dimensao": "mes"})
+            self.assertTrue(cruzamento.is_error)
+            self.assertIn("dimensões distintas", cruzamento.content[0].text)
+            total = await c.call_tool("resumir_transacoes", {})
+            self.assertEqual(total.structured_content["resultados"][0]["transacoes"], 3)
 
     def test_particao_ausente(self):
         (self.pasta / "itbi_2025.parquet").unlink()

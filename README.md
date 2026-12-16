@@ -77,6 +77,8 @@ O mesmo servidor atende por MCP Streamable HTTP em `/mcp`, sem sessão: cada cha
 .venv/bin/python scripts/itbi_mcp.py --transport http --host 0.0.0.0 --port 8080   # em contêiner
 ```
 
+Cada consulta tem teto de tempo (`--tempo-limite`, 20 s), de memória (`--memoria-consulta`, 1GB) e de threads do DuckDB (`--threads-consulta`, 2), e no máximo `--consultas-simultaneas` (4) rodam ao mesmo tempo. As demais esperam uma vaga até o tempo limite. Um agrupamento com mais de 5.000 grupos devolve `status="resultado_grande"` em vez dos resultados. Com os padrões, 20 consultas pesadas simultâneas sobre a base completa usaram cerca de 950 MB.
+
 A porta padrão vem de `$PORT` quando definida. Em `127.0.0.1` o servidor só aceita cabeçalhos `Host` e `Origin` locais. Em outra interface essa verificação fica desligada, e o controle de acesso cabe ao proxy à frente.
 
 ### Perguntas que o agente pode responder

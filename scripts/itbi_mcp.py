@@ -4,12 +4,16 @@ import argparse
 import json
 import math
 import os
+import threading
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal, get_args
 
 import duckdb
 from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
@@ -23,6 +27,16 @@ Cep = Annotated[str, StringConstraints(pattern=r"^[0-9]{5}-?[0-9]{3}$")]
 Numero = Annotated[int, Field(ge=0)]
 Area = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 CORTES_AREA = [40, 60, 90, 120, 200]
+
+
+@dataclass(frozen=True)
+class Limites:
+    """Teto de recursos por consulta, para que um servidor público não seja derrubado por um pedido."""
+    consultas_simultaneas: int = 4
+    tempo_limite_s: float = 20
+    memoria: str = "1GB"
+    threads: int = 2
+    max_grupos: int = 5000
 
 
 class Predio(BaseModel):
@@ -81,7 +95,7 @@ def linhas(cursor):
     return [dict(zip(nomes, row)) for row in cursor.fetchall()]
 
 
-def criar_servidor(data_dir: Path):
+def criar_servidor(data_dir: Path, limites: Limites = Limites()):
     manifest_path = data_dir / "manifest.json"
     if not manifest_path.is_file():
         raise ValueError(f"Manifesto ausente em {data_dir}. Execute scripts/download_explorer.py.")
@@ -125,6 +139,30 @@ def criar_servidor(data_dir: Path):
     """
     rua_parcial = "contains(lower(strip_accents(logradouro)), lower(strip_accents($rua)))"
 
+    vagas = threading.BoundedSemaphore(limites.consultas_simultaneas)
+
+    @contextmanager
+    def conectar():
+        if not vagas.acquire(timeout=limites.tempo_limite_s):
+            raise ToolError("Servidor ocupado com outras consultas. Tente novamente em instantes.")
+        try:
+            with duckdb.connect(config={"memory_limit": limites.memoria, "threads": limites.threads}) as db:
+                # interrupt() on an idle connection is a no-op, so a late timer cannot hit the next call.
+                relogio = threading.Timer(limites.tempo_limite_s, db.interrupt)
+                relogio.start()
+                try:
+                    yield db
+                except duckdb.InterruptException:
+                    raise ToolError(f"A consulta excedeu {limites.tempo_limite_s:g} s. "
+                                     "Restrinja o período, a área ou o raio.") from None
+                except duckdb.OutOfMemoryException:
+                    raise ToolError("A consulta excedeu a memória disponível. "
+                                     "Restrinja o período, a área ou o raio.") from None
+                finally:
+                    relogio.cancel()
+        finally:
+            vagas.release()
+
     def localizar_centro(db, centro):
         criterios = ["g.lat IS NOT NULL", "g.lon IS NOT NULL"]
         local = {"arquivos": arquivos, "geo": geo}
@@ -149,7 +187,7 @@ def criar_servidor(data_dir: Path):
         parametros = {"arquivos": arquivos, "geo": geo}
         condicoes = ["TRUE"]
         distancia = "NULL::DOUBLE"
-        with duckdb.connect() as db:
+        with conectar() as db:
             if filtros.centro:
                 candidatos = localizar_centro(db, filtros.centro)
                 if len(candidatos) != 1:
@@ -186,7 +224,7 @@ def criar_servidor(data_dir: Path):
             fator = "1"
             if filtros.moeda == "ipca":
                 if not ipca:
-                    raise ValueError("Índice IPCA indisponível nesta edição.")
+                    raise ToolError("Índice IPCA indisponível nesta edição.")
                 indice = """LEFT JOIN (SELECT unnest($meses) AS ym, unnest($fatores) AS fator) i
                             ON strftime(t.data_transacao, '%Y-%m') = i.ym"""
                 parametros.update(meses=list(ipca["factors"]), fatores=list(ipca["factors"].values()))
@@ -212,7 +250,7 @@ def criar_servidor(data_dir: Path):
     @servidor.tool()
     def descrever_base() -> dict[str, Any]:
         """Informa fonte, cobertura por ano de pagamento, distritos, segmentos e critérios de preço."""
-        with duckdb.connect() as db:
+        with conectar() as db:
             distritos = db.execute(
                 "SELECT DISTINCT distrito FROM read_parquet(?) WHERE distrito IS NOT NULL ORDER BY 1",
                 [geo],
@@ -249,7 +287,7 @@ def criar_servidor(data_dir: Path):
         """Resume DTIs em até duas dimensões. Quartis contínuos usam valores monetários válidos."""
         filtros = filtros or Filtros()
         if segunda_dimensao and (agrupar_por == "total" or segunda_dimensao in ("total", agrupar_por)):
-            raise ValueError("Escolha duas dimensões distintas para o cruzamento.")
+            raise ToolError("Escolha duas dimensões distintas para o cruzamento.")
         faixas = "CASE WHEN area_m2 IS NULL THEN NULL "
         inicio = 0
         for corte in CORTES_AREA:
@@ -271,8 +309,13 @@ def criar_servidor(data_dir: Path):
         """
         ordem = ", ".join(str(i + 1) for i in range(len(colunas)))
         resposta = consultar(", ".join([*colunas, metricas]), filtros,
-                             f"GROUP BY {ordem} ORDER BY {ordem}" if ordem else "",
-                             {"inicio_recente": inicio_recente})
+                             (f"GROUP BY {ordem} ORDER BY {ordem} " if ordem else "") + "LIMIT $max_grupos",
+                             {"inicio_recente": inicio_recente, "max_grupos": limites.max_grupos + 1})
+        if len(resposta.get("resultados", [])) > limites.max_grupos:
+            del resposta["resultados"]
+            resposta.update(status="resultado_grande", max_grupos=limites.max_grupos, instrucao=(
+                "O agrupamento passa do limite de grupos. Restrinja o período ou o recorte geográfico, "
+                "ou use uma dimensão menos detalhada (ano ou trimestre em vez de mês)."))
         return {**resposta, "agrupar_por": agrupar_por, "segunda_dimensao": segunda_dimensao}
 
     @servidor.tool()
@@ -355,9 +398,15 @@ if __name__ == "__main__":
                         help="Interface HTTP. Use 0.0.0.0 em contêineres.")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8000)),
                         help="Porta HTTP (padrão: $PORT ou 8000).")
+    padrao = Limites()
+    parser.add_argument("--consultas-simultaneas", type=int, default=padrao.consultas_simultaneas)
+    parser.add_argument("--tempo-limite", type=float, default=padrao.tempo_limite_s, help="Segundos por consulta.")
+    parser.add_argument("--memoria-consulta", default=padrao.memoria, help="memory_limit do DuckDB por consulta.")
+    parser.add_argument("--threads-consulta", type=int, default=padrao.threads)
     args = parser.parse_args()
+    limites = Limites(args.consultas_simultaneas, args.tempo_limite, args.memoria_consulta, args.threads_consulta)
     try:
-        server = criar_servidor(args.data_dir)
+        server = criar_servidor(args.data_dir, limites)
     except (ValueError, KeyError, OSError) as exc:
         parser.exit(1, f"Base ITBI indisponível: {exc}\n")
     if args.transport == "stdio":
