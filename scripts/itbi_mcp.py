@@ -1,9 +1,13 @@
 """Servidor MCP de consulta às transações imobiliárias do ITBI de São Paulo."""
 
 import argparse
+import hashlib
 import json
 import math
 import os
+import re
+import tempfile
+import unicodedata
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -20,6 +24,8 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 
 ROOT = Path(__file__).resolve().parents[1]
 FONTE = "https://prefeitura.sp.gov.br/web/fazenda/w/acesso_a_informacao/31501"
+URL_PUBLICA = "https://re.cernum.ia.br"
+VERSAO_BANCO = 1
 Mes = Annotated[str, StringConstraints(pattern=r"^[0-9]{4}-(0[1-9]|1[0-2])$")]
 Texto = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
 Grupo = Literal["total", "ano", "trimestre", "mes", "distrito", "segmento", "faixa_area"]
@@ -31,12 +37,84 @@ CORTES_AREA = [40, 60, 90, 120, 200]
 
 @dataclass(frozen=True)
 class Limites:
-    """Teto de recursos por consulta, para que um servidor público não seja derrubado por um pedido."""
+    """Teto de recursos, para que um servidor público não seja derrubado por um pedido."""
     consultas_simultaneas: int = 4
     tempo_limite_s: float = 20
-    memoria: str = "1GB"
-    threads: int = 2
+    memoria: str = "1GB"  # memory_limit do DuckDB, compartilhado pelas consultas
+    threads: int = 2  # threads do DuckDB, compartilhadas pelas consultas
     max_grupos: int = 5000
+
+
+# Palavra completa → abreviação usada nos logradouros da Prefeitura (a mesma tabela do Explorer).
+ABREVIACOES = {
+    "RUA": "R", "AVENIDA": "AV", "TRAVESSA": "TV", "PRACA": "PC", "ALAMEDA": "AL", "ESTRADA": "ES",
+    "LARGO": "LG", "PASSAGEM": "PS", "PARQUE": "PQ", "VIADUTO": "VD",
+    "DOUTOR": "DR", "DOUTORA": "DRA", "PROFESSOR": "PROF", "PROFESSORA": "PROFA", "PADRE": "PDE",
+    "CORONEL": "CEL", "ENGENHEIRO": "ENG", "SANTA": "STA", "SANTO": "STO", "SAO": "S",
+    "GENERAL": "GAL", "CAPITAO": "CAP", "SOLDADO": "SOLD", "MINISTRO": "MIN", "MONSENHOR": "MONS",
+    "VISCONDE": "VISC", "TENENTE": "TTE", "SARGENTO": "SARG", "MAJOR": "MAJ", "MARECHAL": "MAL",
+    "BRIGADEIRO": "BRIG", "SENADOR": "SEN", "ALMIRANTE": "ALM", "CONSELHEIRO": "CONS",
+    "MARQUES": "MARQ", "EMBAIXADOR": "EMB", "DEPUTADO": "DEP", "PRESIDENTE": "PRES",
+    "COMANDANTE": "COMTE", "ARQUITETO": "ARQ", "JORNALISTA": "JORN", "GOVERNADOR": "GOV",
+    "VEREADOR": "VER", "CARDEAL": "CARD", "PREFEITO": "PREF",
+}
+SINONIMOS = {"QUATORZE": ["CATORZE"], "CATORZE": ["QUATORZE"]}
+CONECTIVOS = {"DE", "DA", "DO", "DOS", "DAS", "E"}
+TIPOS_LOGRADOURO = {"R", "AV", "TV", "PC", "AL", "ES", "LG", "PS", "PQ", "VD", "VP", "RP", "VE", "VIA"}
+TIPOS_LOGRADOURO |= {k for k, v in ABREVIACOES.items() if v in TIPOS_LOGRADOURO}
+UNIDADES = ["ZERO", "UM", "DOIS", "TRES", "QUATRO", "CINCO", "SEIS", "SETE", "OITO", "NOVE", "DEZ", "ONZE",
+            "DOZE", "TREZE", "QUATORZE", "QUINZE", "DEZESSEIS", "DEZESSETE", "DEZOITO", "DEZENOVE"]
+DEZENAS = ["", "", "VINTE", "TRINTA", "QUARENTA", "CINQUENTA", "SESSENTA", "SETENTA", "OITENTA", "NOVENTA"]
+CENTENAS = ["", "CENTO", "DUZENTOS", "TREZENTOS", "QUATROCENTOS", "QUINHENTOS", "SEISCENTOS", "SETECENTOS",
+            "OITOCENTOS", "NOVECENTOS"]
+
+
+def por_extenso(n: int) -> list[str]:
+    """Palavras de um número de 0 a 9999, sem o conectivo "e" (que a busca descarta)."""
+    if n < 20:
+        return [UNIDADES[n]]
+    if n < 100:
+        d, u = divmod(n, 10)
+        return [DEZENAS[d]] + (por_extenso(u) if u else [])
+    if n == 100:
+        return ["CEM"]
+    if n < 1000:
+        c, r = divmod(n, 100)
+        return [CENTENAS[c]] + (por_extenso(r) if r else [])
+    m, r = divmod(n, 1000)
+    return ([] if m == 1 else por_extenso(m)) + ["MIL"] + (por_extenso(r) if r else [])
+
+
+def palavras_logradouro(texto: str) -> list[str]:
+    """Normaliza como nos registros: maiúsculas sem acento, só letras e dígitos, sem conectivos."""
+    texto = re.sub(r"\b1\s*[º°ºo]\b", " PRIMEIRO ", texto, flags=re.IGNORECASE)
+    texto = unicodedata.normalize("NFD", texto).encode("ascii", "ignore").decode().upper()
+    texto = re.sub(r"[^A-Z0-9]+", " ", texto).replace("NOSSA SENHORA", "NSRA")
+    return [p for p in texto.split() if p not in CONECTIVOS]
+
+
+def grafias(palavra: str) -> list[str]:
+    return [palavra, *([ABREVIACOES[palavra]] if palavra in ABREVIACOES else []), *SINONIMOS.get(palavra, [])]
+
+
+def variantes_logradouro(texto: str, sem_tipo: bool = False) -> list[list[list[str]]]:
+    """Cada variante é uma lista de termos; cada termo, as grafias aceitas. Números ganham uma
+    variante por extenso ("25 de janeiro" → VINTE CINCO JANEIRO), como os registros os escrevem."""
+    palavras = palavras_logradouro(texto)
+    if sem_tipo and len(palavras) > 1 and palavras[0] in TIPOS_LOGRADOURO:
+        palavras = palavras[1:]
+    variantes = [[grafias(p) for p in palavras]]
+    if any(p.isdigit() and int(p) < 10000 for p in palavras):
+        extenso = []
+        for p in palavras:
+            if p.isdigit() and int(p) == 1:
+                extenso.append(["UM", "PRIMEIRO", "1"])
+            elif p.isdigit() and int(p) < 10000:
+                extenso.extend(grafias(w) for w in por_extenso(int(p)))
+            else:
+                extenso.append(grafias(p))
+        variantes.append(extenso)
+    return [v for v in variantes if v]
 
 
 class Predio(BaseModel):
@@ -95,7 +173,70 @@ def linhas(cursor):
     return [dict(zip(nomes, row)) for row in cursor.fetchall()]
 
 
-def criar_servidor(data_dir: Path, limites: Limites = Limites()):
+def assinatura_edicao(manifest: dict, geo: Path) -> str:
+    return json.dumps({"versao": VERSAO_BANCO, "edicao": manifest["generated"], "geo": geo.stat().st_size,
+                       "anos": [[p["file"], p["bytes"]] for p in manifest["years"]]}, sort_keys=True)
+
+
+def banco_valido(caminho: Path, assinatura: str) -> bool:
+    if not caminho.is_file():
+        return False
+    try:
+        with duckdb.connect(str(caminho), read_only=True) as db:
+            return db.execute("SELECT assinatura FROM meta").fetchone()[0] == assinatura
+    except duckdb.Error:
+        return False
+
+
+def preparar_banco(data_dir: Path, manifest: dict, arquivos: list[str], geo: Path) -> Path:
+    """Monta (uma vez por edição) um banco DuckDB com a junção geográfica e as tabelas de ruas.
+
+    Ler o banco comprimido é bem mais rápido que reler os Parquet e refazer a junção a cada consulta,
+    e o cache de páginas do DuckDB fica dentro do memory_limit. Na imagem, o build já deixa o banco pronto.
+    """
+    assinatura = assinatura_edicao(manifest, geo)
+    temporario = Path(tempfile.gettempdir()) / f"itbi-{hashlib.sha256(assinatura.encode()).hexdigest()[:12]}.duckdb"
+    for caminho in (data_dir / "itbi.duckdb", temporario):
+        if banco_valido(caminho, assinatura):
+            return caminho
+    destino = data_dir / "itbi.duckdb" if os.access(data_dir, os.W_OK) else temporario
+    parcial = destino.with_name(destino.name + ".parcial")
+    for resto in (parcial, parcial.with_name(parcial.name + ".wal")):
+        resto.unlink(missing_ok=True)
+    with duckdb.connect(str(parcial)) as db:
+        db.execute("""
+            CREATE TABLE itbi AS
+            SELECT t.sql, t.logradouro, t.numero, t.complemento, t.cep, t.natureza, t.valor_transacao,
+                   t.data_transacao, strftime(t.data_transacao, '%Y-%m') AS mes_transacao, t.ano_mes_pag,
+                   t.is_compra_venda, t.segmento, t.area_m2, t.preco_m2, t.mercado_ok,
+                   g.sq, g.distrito, g.lat, g.lon
+            FROM read_parquet($arquivos, union_by_name=true) t
+            LEFT JOIN read_parquet($geo) g ON g.sq = substr(lpad(t.sql, 11, '0'), 1, 6)
+            ORDER BY mes_transacao
+        """, {"arquivos": arquivos, "geo": str(geo)})
+        db.execute("""
+            CREATE TABLE ruas AS
+            SELECT logradouro, count(*) AS transacoes,
+                   list_sort(list_distinct(list(distrito))) AS distritos,
+                   list_sort(list_distinct(list(cep))) AS ceps,
+                   min(numero)::BIGINT AS numero_min, max(numero)::BIGINT AS numero_max
+            FROM itbi WHERE logradouro IS NOT NULL GROUP BY 1
+        """)
+        db.execute(f"""
+            CREATE TABLE rua_palavras AS
+            SELECT DISTINCT logradouro, w FROM (
+                SELECT logradouro, unnest(string_split(trim(regexp_replace(
+                    upper(strip_accents(logradouro)), '[^A-Z0-9]+', ' ', 'g')), ' ')) AS w
+                FROM ruas)
+            WHERE w <> '' AND w NOT IN ({', '.join(f"'{c}'" for c in sorted(CONECTIVOS))})
+        """)
+        db.execute("CREATE TABLE meta AS SELECT $assinatura AS assinatura", {"assinatura": assinatura})
+        db.execute("CHECKPOINT")
+    os.replace(parcial, destino)
+    return destino
+
+
+def validar_edicao(data_dir: Path):
     manifest_path = data_dir / "manifest.json"
     if not manifest_path.is_file():
         raise ValueError(f"Manifesto ausente em {data_dir}. Execute scripts/download_explorer.py.")
@@ -113,8 +254,24 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites()):
         anos.append(ano)
     if not anos:
         raise ValueError("O manifesto não contém anos de pagamento.")
+    return manifest, arquivos, anos
 
-    geo = str(ROOT / "geo" / "quadras_geo.parquet")
+
+def criar_servidor(data_dir: Path, limites: Limites = Limites(), url_publica: str = URL_PUBLICA):
+    manifest, arquivos, anos = validar_edicao(data_dir)
+    geo = ROOT / "geo" / "quadras_geo.parquet"
+    banco = duckdb.connect(str(preparar_banco(data_dir, manifest, arquivos, geo)), read_only=True,
+                           config={"memory_limit": limites.memoria, "threads": limites.threads,
+                                   # The image's data folder is read-only for the server user.
+                                   "temp_directory": str(Path(tempfile.gettempdir()) / "itbi-duckdb")})
+    with banco.cursor() as db:
+        colunas_brutas = dict(db.execute("SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM "
+                                         "read_parquet($a, union_by_name=true))", {"a": arquivos}).fetchall())
+        distritos_oficiais = [d for d, in db.execute(
+            "SELECT DISTINCT distrito FROM read_parquet($g) WHERE distrito IS NOT NULL ORDER BY 1",
+            {"g": str(geo)}).fetchall()]
+        segmentos = [s for s, in db.execute(
+            "SELECT DISTINCT segmento FROM itbi WHERE segmento IS NOT NULL ORDER BY 1").fetchall()]
     ultimo_pagamento = date.fromisoformat(manifest["max_ano_mes_pag"] + "-01")
     inicio_recente = (ultimo_pagamento - timedelta(days=1)).strftime("%Y-%m")
     contexto = {
@@ -133,10 +290,6 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites()):
         if ipca["base"] != manifest["ipca"]["base"]:
             raise ValueError("Mês-base do IPCA diverge do manifesto.")
 
-    origem = """
-        FROM read_parquet($arquivos, union_by_name=true) t
-        LEFT JOIN read_parquet($geo) g ON g.sq = substr(lpad(t.sql, 11, '0'), 1, 6)
-    """
     rua_parcial = "contains(lower(strip_accents(logradouro)), lower(strip_accents($rua)))"
 
     vagas = threading.BoundedSemaphore(limites.consultas_simultaneas)
@@ -146,7 +299,8 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites()):
         if not vagas.acquire(timeout=limites.tempo_limite_s):
             raise ToolError("Servidor ocupado com outras consultas. Tente novamente em instantes.")
         try:
-            with duckdb.connect(config={"memory_limit": limites.memoria, "threads": limites.threads}) as db:
+            # Each cursor is its own connection to the shared read-only database.
+            with banco.cursor() as db:
                 # interrupt() on an idle connection is a no-op, so a late timer cannot hit the next call.
                 relogio = threading.Timer(limites.tempo_limite_s, db.interrupt)
                 relogio.start()
@@ -164,11 +318,11 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites()):
             vagas.release()
 
     def localizar_centro(db, centro):
-        criterios = ["g.lat IS NOT NULL", "g.lon IS NOT NULL"]
-        local = {"arquivos": arquivos, "geo": geo}
+        criterios = ["lat IS NOT NULL", "lon IS NOT NULL"]
+        local = {}
         for nome, valor, sql in [
             ("rua", centro.logradouro, rua_parcial), ("numero", centro.numero, "numero = $numero"),
-            ("cep", centro.cep, "cep = replace($cep, '-', '')"), ("sq", centro.quadra, "g.sq = $sq"),
+            ("cep", centro.cep, "cep = replace($cep, '-', '')"), ("sq", centro.quadra, "sq = $sq"),
         ]:
             if valor is not None:
                 local[nome] = valor
@@ -176,15 +330,14 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites()):
         # A selected block alone identifies its centroid, independently of street aliases.
         rua = "NULL::VARCHAR" if centro.quadra and not centro.logradouro else "logradouro"
         return linhas(db.execute(f"""
-            SELECT DISTINCT {rua} AS rua, sq AS quadra, lat, lon {origem}
+            SELECT DISTINCT {rua} AS rua, sq AS quadra, lat, lon FROM itbi
             WHERE {' AND '.join(criterios)} ORDER BY 1, 2 LIMIT 51
         """, local))
 
     def consultar(projecao, filtros, sufixo="", extras=None):
         resposta = {**contexto, "filtros": filtros.model_dump(exclude_none=True)}
-        mes = ("ano_mes_pag" if filtros.referencia == "pagamento"
-               else "strftime(data_transacao, '%Y-%m')")
-        parametros = {"arquivos": arquivos, "geo": geo}
+        mes = "ano_mes_pag" if filtros.referencia == "pagamento" else "mes_transacao"
+        parametros = {}
         condicoes = ["TRUE"]
         distancia = "NULL::DOUBLE"
         with conectar() as db:
@@ -198,7 +351,7 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites()):
                 resposta["centro_resolvido"] = centro_geo
                 parametros.update(lat=centro_geo["lat"], lon=centro_geo["lon"],
                                   escala=111320 * math.cos(math.radians(centro_geo["lat"])))
-                distancia = "sqrt(pow((g.lat - $lat) * 110574, 2) + pow((g.lon - $lon) * $escala, 2))"
+                distancia = "sqrt(pow((lat - $lat) * 110574, 2) + pow((lon - $lon) * $escala, 2))"
 
             for nome, valor, sql in [
                 ("de", filtros.de, "periodo >= $de"), ("ate", filtros.ate, "periodo <= $ate"),
@@ -226,15 +379,15 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites()):
                 if not ipca:
                     raise ToolError("Índice IPCA indisponível nesta edição.")
                 indice = """LEFT JOIN (SELECT unnest($meses) AS ym, unnest($fatores) AS fator) i
-                            ON strftime(t.data_transacao, '%Y-%m') = i.ym"""
+                            ON t.mes_transacao = i.ym"""
                 parametros.update(meses=list(ipca["factors"]), fatores=list(ipca["factors"].values()))
                 fator = "i.fator"
                 resposta.update(unidade="DTI paga, valores em reais corrigidos pelo IPCA", base_ipca=ipca["base"])
             registros = linhas(db.execute(f"""
                 WITH base AS (
-                    SELECT t.*, g.distrito, {mes} AS periodo, {distancia} AS distancia_m,
+                    SELECT t.*, {mes} AS periodo, {distancia} AS distancia_m,
                            valor_transacao * {fator} AS valor, preco_m2 * {fator} AS m2
-                    {origem} {indice}
+                    FROM itbi t {indice}
                 )
                 SELECT {projecao} FROM base WHERE {' AND '.join(condicoes)} {sufixo}
             """, {**parametros, **(extras or {})}))
@@ -243,27 +396,38 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites()):
     servidor = MCPServer("ITBI São Paulo", instructions=(
         "Consulte descrever_base para cobertura e códigos. Cite a fonte, o período, a referência "
         "temporal e a amostra. Os meses recentes podem estar incompletos pelo atraso no pagamento. "
+        "Antes de filtrar por endereço, use buscar_logradouro para obter a grafia cadastral da rua "
+        "(por exemplo, 'rua 25 de janeiro' é R VINTE E CINCO DE JANEIRO). "
         "Para moradores, liste as últimas compras e vendas no endereço exato. Para estimar uma faixa, "
-        "confirme a área construída do IPTU e compare vendas integrais de apartamentos semelhantes no prédio."
+        "confirme a área construída do IPTU e compare vendas integrais de apartamentos semelhantes no prédio. "
+        "Para análises amplas ou muitos registros, use os arquivos Parquet de descrever_base.arquivos_brutos "
+        "em vez de paginar listar_transacoes."
     ))
+    url_parquet = url_publica.rstrip("/") + "/parquet/"
+    arquivos_brutos = {
+        "descricao": "Base completa em Parquet, um arquivo por ano de pagamento, servida como arquivo estático "
+                     "(cache de CDN, CORS liberado, leitura parcial por Range). Use-a para análises amplas "
+                     "ou extração em massa.",
+        "manifesto": url_parquet + "manifest.json",
+        "anos": [{"ano_pagamento": int(p["year"]), "url": url_parquet + p["file"], "bytes": p["bytes"],
+                  "dtis": p["rows"]} for p in manifest["years"]],
+        "ipca": url_parquet + "ipca.json" if ipca else None,
+        "quadras_geo": url_publica.rstrip("/") + "/geo/quadras_geo.parquet",
+        "juncao_geo": "quadras_geo.sq = substr(lpad(itbi.sql, 11, '0'), 1, 6) → distrito, subprefeitura, lat, lon",
+        "colunas": colunas_brutas,
+        "exemplo_duckdb": (
+            f"SELECT segmento, count(*), median(preco_m2) FROM read_parquet('{url_parquet}itbi_*.parquet') "
+            "WHERE mercado_ok GROUP BY 1  -- no DuckDB, liste as URLs explicitamente: HTTP não aceita curinga"),
+    }
 
     @servidor.tool()
     def descrever_base() -> dict[str, Any]:
         """Informa fonte, cobertura por ano de pagamento, distritos, segmentos e critérios de preço."""
-        with conectar() as db:
-            distritos = db.execute(
-                "SELECT DISTINCT distrito FROM read_parquet(?) WHERE distrito IS NOT NULL ORDER BY 1",
-                [geo],
-            ).fetchall()
-            segmentos = db.execute(
-                "SELECT DISTINCT segmento FROM read_parquet(?, union_by_name=true) "
-                "WHERE segmento IS NOT NULL ORDER BY 1", [arquivos],
-            ).fetchall()
         return {
             **contexto,
             "dtis_por_ano_pagamento": {str(p["year"]): p["rows"] for p in manifest["years"]},
-            "distritos": [d for d, in distritos],
-            "segmentos": [s for s, in segmentos],
+            "distritos": distritos_oficiais,
+            "segmentos": segmentos,
             "dimensoes": list(get_args(Grupo)),
             "faixa_area": {"cortes_m2": CORTES_AREA, "convencao": "Limite inferior inclusivo e superior exclusivo."},
             "metricas": ["contagem", "soma do valor", "P25, mediana e P75 do valor e do preço por m²", "amostras válidas"],
@@ -279,6 +443,7 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites()):
                 "(incluindo áreas comuns em condomínios) ou a área do terreno para terrenos.",
                 "A mediana por m² considera apenas linhas com preco_m2 válido. Grupos sem informação têm chave nula.",
             ],
+            "arquivos_brutos": arquivos_brutos,
         }
 
     @servidor.tool()
@@ -341,8 +506,116 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites()):
             return resposta
         registros = resposta.pop("resultados")
         mais = len(registros) > limite
-        return {**resposta, "ha_mais": mais, "registros": registros[:limite],
-                "proximo_deslocamento": deslocamento + limite if mais else None}
+        resposta.update(ha_mais=mais, registros=registros[:limite],
+                        proximo_deslocamento=deslocamento + limite if mais else None)
+        if not registros and (filtros.logradouro or filtros.predio):
+            resposta["dica"] = "Nenhum registro. Confirme a grafia cadastral da rua com buscar_logradouro."
+        elif mais and deslocamento + limite >= 300:
+            resposta["dica"] = ("Para muitos registros, leia os arquivos Parquet indicados em "
+                                "descrever_base.arquivos_brutos em vez de paginar.")
+        return resposta
+
+    @servidor.tool()
+    def buscar_logradouro(texto: Texto | None = None, numero: Numero | None = None, cep: Cep | None = None,
+                          distrito: Texto | None = None,
+                          limite: Annotated[int, Field(ge=1, le=20)] = 10) -> dict[str, Any]:
+        """Encontra a grafia cadastral de uma rua a partir do que a pessoa digitou.
+
+        Tolera acentos, abreviações (Rua/R, Avenida/AV, Doutor/DR), números escritos com algarismos
+        ("rua 25 de janeiro" → R VINTE E CINCO DE JANEIRO), erros de digitação e tipo de logradouro trocado.
+        Passe o número do prédio em `numero` (não dentro do texto) para priorizar as ruas com negócios nesse
+        número, e `cep` ou `distrito` para desambiguar. Só com `cep`, lista as ruas desse CEP. Use o
+        `logradouro` devolvido em filtros.predio (com o número) ou em filtros.logradouro. A mesma rua pode
+        ter mais de uma grafia nos registros (AV BRIG FARIA LIMA e AV BRIGADEIRO FARIA LIMA): considere todas
+        as que forem a mesma via.
+        """
+        if not texto and not cep:
+            raise ToolError("Informe o texto da rua ou um CEP.")
+        parametros: dict[str, Any] = {"limite": limite}
+        restricoes = []
+        if cep:
+            parametros["cep"] = cep.replace("-", "")
+            restricoes.append("list_contains(r.ceps, $cep)")
+        if distrito:
+            parametros["distrito"] = distrito
+            restricoes.append("list_contains(list_transform(r.distritos, d -> lower(strip_accents(d))), "
+                              "lower(strip_accents($distrito)))")
+        no_numero = "NULL::BIGINT"
+        if numero is not None:
+            parametros["numero"] = numero
+            no_numero = "(SELECT count(*) FROM itbi i WHERE i.logradouro = r.logradouro AND i.numero = $numero)"
+
+        def termo(grafias_aceitas, modo, params):
+            ors = []
+            for g in grafias_aceitas:
+                nome = f"p{len(params)}"
+                params[nome] = g
+                if modo == "exato" or g.isdigit() or len(g) <= 2:
+                    ors.append(f"w = ${nome}")
+                    continue
+                ors.append(f"starts_with(w, ${nome})")
+                if modo == "aproximado" and len(g) >= 4:
+                    k = 2 if len(g) >= 8 else 1
+                    ors.append(f"(abs(length(w) - {len(g)}) <= {k} AND damerau_levenshtein(w, ${nome}) <= {k})")
+            return "(" + " OR ".join(ors) + ")"
+
+        def todas_as_palavras(variantes, modo, params, nome_completo=False):
+            blocos = []
+            for termos in variantes:
+                sql = " INTERSECT ".join(
+                    f"SELECT logradouro FROM rua_palavras WHERE {termo(t, modo, params)}" for t in termos)
+                if nome_completo:
+                    sql += (" INTERSECT SELECT logradouro FROM rua_palavras GROUP BY 1 "
+                            f"HAVING count(*) = {len(termos)}")
+                blocos.append(f"({sql})")
+            return " UNION ".join(blocos)
+
+        # Progressively looser: exact name → exact words without the street type (the user may say
+        # "rua" for an avenue) → word prefixes → typo-tolerant, with and without the type.
+        if texto:
+            variantes = variantes_logradouro(texto)
+            if not variantes:
+                raise ToolError("O texto não contém um nome de rua.")
+            sem_tipo = variantes_logradouro(texto, sem_tipo=True)
+            niveis = [("nome_exato", lambda p: todas_as_palavras(variantes, "exato", p, nome_completo=True))]
+            if sem_tipo != variantes:
+                niveis.append(("palavras_exatas_sem_tipo", lambda p: todas_as_palavras(sem_tipo, "exato", p)))
+            niveis += [("contem_as_palavras", lambda p: todas_as_palavras(variantes, "prefixo", p)),
+                       ("aproximado", lambda p: todas_as_palavras(variantes, "aproximado", p))]
+            if sem_tipo != variantes:
+                niveis.append(("aproximado_sem_tipo", lambda p: todas_as_palavras(sem_tipo, "aproximado", p)))
+        else:
+            niveis = [("ruas_do_cep", lambda p: "SELECT logradouro FROM ruas")]
+
+        with conectar() as db:
+            for criterio, montar in niveis:
+                params = dict(parametros)
+                origem = montar(params)
+                candidatos = linhas(db.execute(f"""
+                    SELECT r.logradouro, r.transacoes, r.distritos, r.ceps[1:5] AS ceps,
+                           len(r.ceps) AS total_ceps, r.numero_min, r.numero_max,
+                           {no_numero} AS transacoes_no_numero, count(*) OVER () AS total
+                    FROM ruas r JOIN ({origem}) c USING (logradouro)
+                    {"WHERE " + " AND ".join(restricoes) if restricoes else ""}
+                    ORDER BY transacoes_no_numero DESC NULLS LAST, r.transacoes DESC, r.logradouro
+                    LIMIT $limite
+                """, params))
+                if candidatos:
+                    break
+        resposta = {"fonte": FONTE, "edicao": contexto["edicao"], "texto": texto, "numero": numero, "cep": cep}
+        if not candidatos:
+            return {**resposta, "status": "nao_encontrado", "candidatos": [], "instrucao": (
+                "Nenhuma rua encontrada. Tente só o nome principal (sem tipo, título ou número), "
+                "confira a grafia ou informe o CEP.")}
+        total = candidatos[0]["total"]
+        for c in candidatos:
+            del c["total"]
+            if numero is None:
+                del c["transacoes_no_numero"]
+            else:
+                c["filtro_predio"] = {"logradouro": c["logradouro"], "numero": numero}
+        return {**resposta, "criterio": criterio, "total_encontrado": total, "ha_mais": total > len(candidatos),
+                "candidatos": candidatos}
 
     @servidor.prompt()
     def meu_apartamento(logradouro: Texto, numero: Numero,
@@ -376,7 +649,7 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites()):
             "pela área construída do IPTU. Andar, vista e estado de conservação podem influenciar o preço. "
             "Se faltar área, pergunte pela área construída do IPTU após mostrar o histórico. "
             "Com menos de cinco comparáveis válidos, informe a contagem e ofereça pesquisar o entorno "
-            "separadamente. Se o prédio não tiver registros, confirme a grafia cadastral e o número. "
+            "separadamente. Se o prédio não tiver registros, confirme a grafia cadastral com buscar_logradouro. "
             "Cite a fonte e o último mês de pagamento. Dados da consulta:\n" + json.dumps(dados, ensure_ascii=False)
         )
 
@@ -401,12 +674,22 @@ if __name__ == "__main__":
     padrao = Limites()
     parser.add_argument("--consultas-simultaneas", type=int, default=padrao.consultas_simultaneas)
     parser.add_argument("--tempo-limite", type=float, default=padrao.tempo_limite_s, help="Segundos por consulta.")
-    parser.add_argument("--memoria-consulta", default=padrao.memoria, help="memory_limit do DuckDB por consulta.")
-    parser.add_argument("--threads-consulta", type=int, default=padrao.threads)
+    parser.add_argument("--memoria", default=padrao.memoria, help="memory_limit do DuckDB (total).")
+    parser.add_argument("--threads", type=int, default=padrao.threads, help="Threads do DuckDB (total).")
+    parser.add_argument("--url-publica", default=URL_PUBLICA, help="Onde os arquivos Parquet são servidos.")
+    parser.add_argument("--preparar", action="store_true",
+                        help="Só monta o banco DuckDB da edição em --data-dir e sai (usado no build da imagem).")
     args = parser.parse_args()
-    limites = Limites(args.consultas_simultaneas, args.tempo_limite, args.memoria_consulta, args.threads_consulta)
+    if args.preparar:
+        try:
+            manifest, arquivos, _ = validar_edicao(args.data_dir)
+            print(preparar_banco(args.data_dir, manifest, arquivos, ROOT / "geo" / "quadras_geo.parquet"))
+        except (ValueError, KeyError, OSError) as exc:
+            parser.exit(1, f"Base ITBI indisponível: {exc}\n")
+        raise SystemExit(0)
+    limites = Limites(args.consultas_simultaneas, args.tempo_limite, args.memoria, args.threads)
     try:
-        server = criar_servidor(args.data_dir, limites)
+        server = criar_servidor(args.data_dir, limites, args.url_publica)
     except (ValueError, KeyError, OSError) as exc:
         parser.exit(1, f"Base ITBI indisponível: {exc}\n")
     if args.transport == "stdio":

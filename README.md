@@ -75,7 +75,9 @@ O mesmo servidor atende por MCP Streamable HTTP em `/mcp`, sem sessão: cada cha
 .venv/bin/python scripts/itbi_mcp.py --transport http --host 0.0.0.0 --port 8080   # em contêiner
 ```
 
-Cada consulta tem teto de tempo (`--tempo-limite`, 20 s), de memória (`--memoria-consulta`, 1GB) e de threads do DuckDB (`--threads-consulta`, 2), e no máximo `--consultas-simultaneas` (4) rodam ao mesmo tempo. As demais esperam uma vaga até o tempo limite. Um agrupamento com mais de 5.000 grupos devolve `status="resultado_grande"` em vez dos resultados. Com os padrões, 20 consultas pesadas simultâneas sobre a base completa usaram cerca de 950 MB.
+Na primeira execução de cada edição, o servidor monta `itbi.duckdb` ao lado dos Parquet (a junção com as quadras e as tabelas de ruas, cerca de 140 MB) e depois só lê esse banco. `--preparar` monta o banco e sai; a imagem Docker faz isso no build.
+
+Cada consulta tem teto de tempo (`--tempo-limite`, 20 s), e no máximo `--consultas-simultaneas` (4) rodam ao mesmo tempo; as demais esperam uma vaga até o tempo limite. O DuckDB divide entre elas `--memoria` (1GB) e `--threads` (2). Um agrupamento com mais de 5.000 grupos devolve `status="resultado_grande"` em vez dos resultados.
 
 A porta padrão vem de `$PORT` quando definida. Em `127.0.0.1` o servidor só aceita cabeçalhos `Host` e `Origin` locais. Em outra interface essa verificação fica desligada, e o controle de acesso cabe ao proxy à frente.
 
@@ -89,10 +91,29 @@ Conecte o cliente a `https://re.cernum.ia.br/mcp`.
 
 | Pergunta | Ferramenta e recorte |
 | --- | --- |
-| Até que mês a base cobre pagamentos? Quais segmentos estão disponíveis? | `descrever_base` informa a cobertura, os distritos e os códigos de segmento. |
+| Até que mês a base cobre pagamentos? Quais segmentos estão disponíveis? | `descrever_base` informa a cobertura, os distritos, os códigos de segmento e os links dos arquivos Parquet. |
+| Como a minha rua aparece nos registros? | `buscar_logradouro` com o que a pessoa digitou (`"rua 25 de janeiro"`, `"R. Dr. Arnaldo"`, `"oscar fraire"`) e, se souber, o número do prédio, o CEP ou o distrito. Devolve a grafia cadastral, quantos negócios há na rua e no número, distritos e CEPs. Só com o CEP, lista as ruas desse CEP. |
 | Quantas compras e vendas tiveram ITBI pago por distrito em 2025? | `resumir_transacoes` com `agrupar_por="distrito"`, referência `pagamento`, meses de `2025-01` a `2025-12` e `somente_compra_venda=true`. |
 | Qual foi a mediana do m² nas vendas integrais de apartamentos em Pinheiros em 2025? | `resumir_transacoes` com referência `transacao`, o mesmo intervalo, distrito `Pinheiros`, segmento `apt_condominio` e `somente_mercado=true`. O resultado inclui quantas DTIs têm preço por m² válido. |
 | Quais foram as últimas transações na Rua Direita, no distrito da Sé? | `listar_transacoes` com `logradouro="Direita"` e `distrito="Sé"`. O campo `limite` aceita de 1 a 100 registros, e `ha_mais` indica se há outros. |
+
+### Base completa para download
+
+Para análises amplas ou para trabalhar com muitos registros, use os arquivos em vez de paginar `listar_transacoes`. São um Parquet por ano de pagamento, servidos pela CDN da Cloudflare com CORS liberado e leitura parcial por Range:
+
+- `https://re.cernum.ia.br/parquet/manifest.json`: anos, tamanhos e número de DTIs
+- `https://re.cernum.ia.br/parquet/itbi_AAAA.parquet`: um arquivo por ano, de 2006 em diante
+- `https://re.cernum.ia.br/parquet/ipca.json`: fatores de correção pelo IPCA por mês
+- `https://re.cernum.ia.br/geo/quadras_geo.parquet`: distrito, subprefeitura e coordenadas por quadra fiscal, juntados por `substr(lpad(sql, 11, '0'), 1, 6)`
+
+```sql
+-- DuckDB
+SELECT segmento, count(*), median(preco_m2)
+FROM read_parquet('https://re.cernum.ia.br/parquet/itbi_2025.parquet')
+WHERE mercado_ok GROUP BY 1;
+```
+
+`descrever_base` devolve a mesma lista com as colunas e seus tipos.
 
 ### Quanto vale meu apartamento e quais foram as últimas vendas no prédio?
 

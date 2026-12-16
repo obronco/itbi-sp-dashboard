@@ -11,7 +11,7 @@ from urllib.request import urlopen
 import duckdb
 from mcp.client import Client
 
-from scripts.itbi_mcp import Limites, criar_servidor
+from scripts.itbi_mcp import Limites, criar_servidor, por_extenso, variantes_logradouro
 
 
 class ConsultasITBI(unittest.IsolatedAsyncioTestCase):
@@ -161,6 +161,49 @@ class ConsultasITBI(unittest.IsolatedAsyncioTestCase):
             self.assertIn("dimensões distintas", cruzamento.content[0].text)
             total = await c.call_tool("resumir_transacoes", {})
             self.assertEqual(total.structured_content["resultados"][0]["transacoes"], 3)
+
+    async def test_buscar_logradouro(self):
+        async with Client(self.server, raise_exceptions=False) as c:
+            achado = (await c.call_tool("buscar_logradouro", {"texto": "Rua Sé", "numero": 10})).structured_content
+            self.assertEqual(achado["criterio"], "nome_exato")
+            self.assertEqual(achado["candidatos"][0]["logradouro"], "R SÉ")
+            self.assertEqual(achado["candidatos"][0]["transacoes_no_numero"], 3)
+            self.assertEqual(achado["candidatos"][0]["filtro_predio"], {"logradouro": "R SÉ", "numero": 10})
+            tipo_trocado = (await c.call_tool("buscar_logradouro", {"texto": "avenida se"})).structured_content
+            self.assertEqual(tipo_trocado["criterio"], "palavras_exatas_sem_tipo")
+            por_cep = (await c.call_tool("buscar_logradouro", {"cep": "01000-000"})).structured_content
+            self.assertEqual([x["logradouro"] for x in por_cep["candidatos"]], ["R SÉ"])
+            nada = (await c.call_tool("buscar_logradouro", {"texto": "xyzzy"})).structured_content
+            self.assertEqual(nada["status"], "nao_encontrado")
+            vazio = await c.call_tool("buscar_logradouro", {})
+            self.assertTrue(vazio.is_error)
+            dica = await c.call_tool("listar_transacoes", {"filtros": {"predio": {"logradouro": "R SE", "numero": 11}}})
+            self.assertIn("buscar_logradouro", dica.structured_content["dica"])
+
+    def test_variantes_logradouro(self):
+        self.assertEqual(por_extenso(25), ["VINTE", "CINCO"])
+        self.assertEqual(por_extenso(1932), ["MIL", "NOVECENTOS", "TRINTA", "DOIS"])
+        self.assertEqual(por_extenso(100), ["CEM"])
+        self.assertIn([["VINTE"], ["CINCO"], ["JANEIRO"]], [v[1:] for v in variantes_logradouro("Rua 25 de Janeiro")])
+        self.assertEqual(variantes_logradouro("Av. São João", sem_tipo=True), [[["SAO", "S"], ["JOAO"]]])
+        self.assertEqual(variantes_logradouro("rua 1º de março")[0][1], ["PRIMEIRO"])
+
+    async def test_arquivos_brutos(self):
+        async with Client(criar_servidor(self.pasta, url_publica="https://exemplo.test")) as c:
+            brutos = (await c.call_tool("descrever_base", {})).structured_content["arquivos_brutos"]
+            self.assertEqual(brutos["anos"], [{"ano_pagamento": 2025, "dtis": 3, "bytes": (self.pasta / "itbi_2025.parquet").stat().st_size,
+                                               "url": "https://exemplo.test/parquet/itbi_2025.parquet"}])
+            self.assertEqual(brutos["colunas"]["preco_m2"], "INTEGER")
+
+    def test_banco_reconstruido_quando_a_edicao_muda(self):
+        banco = self.pasta / "itbi.duckdb"
+        self.assertTrue(banco.is_file())
+        manifesto = json.loads((self.pasta / "manifest.json").read_text())
+        manifesto["generated"] = "2025-03-01"
+        (self.pasta / "manifest.json").write_text(json.dumps(manifesto))
+        antes = banco.stat().st_mtime_ns
+        criar_servidor(self.pasta)
+        self.assertNotEqual(banco.stat().st_mtime_ns, antes)
 
     def test_particao_ausente(self):
         (self.pasta / "itbi_2025.parquet").unlink()

@@ -140,6 +140,7 @@ jobs:
           cp index.html site/
           mkdir -p site/geo
           cp geo/quadras_geo.parquet site/geo/
+          cp cloudflare/_headers site/
           ls -lh site/
 
       # Pushes made with the workflow's token don't trigger another run

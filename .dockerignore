@@ -4,3 +4,4 @@
 !geo/quadras_geo.parquet
 !parquet
 !parquet/**
+parquet/itbi.duckdb*
