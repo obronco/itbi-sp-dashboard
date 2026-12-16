@@ -1,7 +1,9 @@
 # Servidor MCP do ITBI São Paulo, com a edição dos dados embutida na imagem.
 # Antes do build, parquet/ precisa conter uma edição completa: scripts/download_explorer.py localmente,
 # ou a cópia de site/parquet feita pelo workflow de atualização.
-FROM --platform=linux/amd64 python:3.13-slim
+# Docker Hub's official image through AWS's public mirror: Docker Hub refuses GitHub runners at times
+# (429 / 401 on anonymous pulls).
+FROM --platform=linux/amd64 public.ecr.aws/docker/library/python:3.13-slim
 
 # glibc gives each worker thread its own malloc arena, and they are never returned: 24 heavy calls
 # reached 1.3 GB without this cap and ~760 MB with it, which fits the 1 GiB instance.
