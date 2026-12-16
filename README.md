@@ -81,6 +81,19 @@ Cada consulta tem teto de tempo (`--tempo-limite`, 20 s), de memória (`--memori
 
 A porta padrão vem de `$PORT` quando definida. Em `127.0.0.1` o servidor só aceita cabeçalhos `Host` e `Origin` locais. Em outra interface essa verificação fica desligada, e o controle de acesso cabe ao proxy à frente.
 
+### Servidor público na Cloudflare
+
+`cloudflare/` contém um Worker que limita cada IP a 60 requisições por minuto e repassa `/mcp` a dois contêineres (instância `standard-1`) criados pelo `Dockerfile` da raiz. A imagem embute a edição baixada em `parquet/`. O contêiner dorme após 10 minutos sem uso, e a primeira chamada seguinte espera o servidor responder em `/health`.
+
+O workflow `Deploy MCP server (Cloudflare)` roda após cada publicação do Explorer: testa o servidor, baixa a edição publicada e executa `wrangler deploy`. Ele exige o plano Workers Paid e os secrets `CLOUDFLARE_API_TOKEN` e `CLOUDFLARE_ACCOUNT_ID`. Sem eles, o deploy é pulado. Para publicar da sua máquina, com Docker em execução:
+
+```bash
+.venv/bin/python scripts/download_explorer.py   # se parquet/ ainda não existir
+cd cloudflare && npm ci && npx wrangler deploy
+```
+
+Depois, conecte o cliente a `https://itbi-sp-mcp.<sua-conta>.workers.dev/mcp`.
+
 ### Perguntas que o agente pode responder
 
 | Pergunta | Ferramenta e recorte |

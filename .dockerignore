@@ -1,0 +1,6 @@
+*
+!requirements-mcp.txt
+!scripts/itbi_mcp.py
+!geo/quadras_geo.parquet
+!parquet
+!parquet/**
