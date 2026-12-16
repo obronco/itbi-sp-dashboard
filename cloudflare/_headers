@@ -2,7 +2,7 @@
 # these headers let browsers, DuckDB and other tools read the raw data from anywhere.
 /parquet/itbi_*
   Access-Control-Allow-Origin: *
-  Access-Control-Expose-Headers: Content-Length, Content-Range, ETag
+  Access-Control-Expose-Headers: Content-Length, ETag
   Cache-Control: public, max-age=600, stale-while-revalidate=86400
 /parquet/manifest.json
   Access-Control-Allow-Origin: *

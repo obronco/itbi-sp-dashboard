@@ -406,7 +406,7 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites(), url_publica: st
     url_parquet = url_publica.rstrip("/") + "/parquet/"
     arquivos_brutos = {
         "descricao": "Base completa em Parquet, um arquivo por ano de pagamento, servida como arquivo estático "
-                     "(cache de CDN, CORS liberado, leitura parcial por Range). Use-a para análises amplas "
+                     "(cache de CDN, CORS liberado; cada arquivo é baixado inteiro, até ~4 MB). Use-a para análises amplas "
                      "ou extração em massa.",
         "manifesto": url_parquet + "manifest.json",
         "anos": [{"ano_pagamento": int(p["year"]), "url": url_parquet + p["file"], "bytes": p["bytes"],

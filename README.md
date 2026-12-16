@@ -99,7 +99,7 @@ Conecte o cliente a `https://re.cernum.ia.br/mcp`.
 
 ### Base completa para download
 
-Para análises amplas ou para trabalhar com muitos registros, use os arquivos em vez de paginar `listar_transacoes`. São um Parquet por ano de pagamento, servidos pela CDN da Cloudflare com CORS liberado e leitura parcial por Range:
+Para análises amplas ou para trabalhar com muitos registros, use os arquivos em vez de paginar `listar_transacoes`. São um Parquet por ano de pagamento, servidos pela CDN da Cloudflare com CORS liberado. O servidor de arquivos não atende leitura parcial (Range), então cada ano é baixado inteiro (até ~4 MB):
 
 - `https://re.cernum.ia.br/parquet/manifest.json`: anos, tamanhos e número de DTIs
 - `https://re.cernum.ia.br/parquet/itbi_AAAA.parquet`: um arquivo por ano, de 2006 em diante
