@@ -166,6 +166,17 @@ cd cloudflare && npm ci && npx wrangler deploy
 
 The workflow also runs automatically on the 5th of every month (shortly after the municipal monthly release).
 
+The Prefeitura's server often refuses GitHub-hosted runners. A year the run cannot download comes from a copy built by the current pipeline: `manifest.json` carries `pipeline`, a hash of `download_itbi.py` and `preprocess_itbi.py`. The live site's copy is used when it is current; otherwise the `dados` release, which holds an edition built on another machine; if neither matches, the live copy stays, with a warning. After changing the pipeline while runners are blocked, rebuild locally and refresh the release:
+
+```bash
+python scripts/download_itbi.py --years 2006-2026
+python scripts/preprocess_itbi.py --out-dir out/recent
+python scripts/preprocess_itbi.py --years 2006-2021 --out-dir out/history
+mkdir -p out/all && cp out/history/itbi_*.parquet out/recent/itbi_*.parquet out/all/
+python scripts/preprocess_itbi.py --manifest out/all
+gh release upload dados out/all/itbi_*.parquet out/all/manifest.json --clobber
+```
+
 ## Download URLs
 
 The Prefeitura renames the current year's Excel every month, so `scripts/download_itbi.py` reads the links from the official page on every run (https://prefeitura.sp.gov.br/web/fazenda/w/acesso_a_informacao/31501) and takes the 5 most recent years. `YEAR_URLS` in that script is only a fallback for a year the page parse misses. Each download's source link is saved next to it (`data/itbi_YYYY.url`); a changed link triggers a fresh download.

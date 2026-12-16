@@ -111,28 +111,56 @@ jobs:
           path: history
           key: ${{ steps.cache-history.outputs.cache-primary-key }}
 
-      # Site data = history + recent years; any year still missing (a failed
-      # download) comes from the live site. The live site before per-year
-      # files had a single itbi_sp_5y.parquet, which is split into years.
-      - name: Assemble data (+ fallback to the live site)
+      # Site data = history + recent years built in this run. A year this run
+      # could not build (the Prefeitura often blocks GitHub-hosted runners)
+      # comes from a copy built by the current pipeline (manifest "pipeline"
+      # = hash of the scripts): the live site if it is current, else the
+      # `dados` release, which holds a locally built edition uploaded with
+      #   gh release upload dados <dir>/itbi_*.parquet <dir>/manifest.json --clobber
+      # Only when neither is current does the live copy (older pipeline) stay.
+      - name: Assemble data (+ fallback to the live site or the dados release)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           BASE="https://re.cernum.ia.br"
-          mkdir -p site/parquet
+          mkdir -p site/parquet release
           cp history/itbi_*.parquet site/parquet/ 2>/dev/null || true
           cp parquet/itbi_*.parquet site/parquet/ 2>/dev/null || true
-          if curl -fsSL --retry 3 -o live_manifest.json "$BASE/parquet/manifest.json"; then
-            for f in $(python -c "import json; print(' '.join(e['file'] for e in json.load(open('live_manifest.json'))['years']))"); do
-              if [ ! -f "site/parquet/$f" ]; then
-                echo "::warning::$f not built in this run — taking the live copy"
-                curl -fsSL --retry 3 -o "site/parquet/$f" "$BASE/parquet/$f"
+          ATUAL=$(python -c "import sys; sys.path.insert(0, 'scripts'); import preprocess_itbi as p; print(p.pipeline_version())")
+          versao() { python -c "import json, sys; print(json.load(open(sys.argv[1])).get('pipeline', ''))" "$1" 2>/dev/null; }
+          gh release download dados --dir release --pattern 'manifest.json' 2>/dev/null || true
+          LIVE_OK=0; REL_OK=0
+          if curl -fsSL --retry 3 -A "itbi-deploy" -o live_manifest.json "$BASE/parquet/manifest.json"; then
+            [ "$(versao live_manifest.json)" = "$ATUAL" ] && LIVE_OK=1
+          fi
+          [ -f release/manifest.json ] && [ "$(versao release/manifest.json)" = "$ATUAL" ] && REL_OK=1
+          echo "pipeline $ATUAL — live current: $LIVE_OK, release current: $REL_OK"
+          anos() { python -c "import json, sys; print(' '.join(e['file'] for e in json.load(open(sys.argv[1]))['years']))" "$1"; }
+          LISTA=""
+          [ -f live_manifest.json ] && LISTA="$LISTA $(anos live_manifest.json)"
+          [ -f release/manifest.json ] && LISTA="$LISTA $(anos release/manifest.json)"
+          for f in $(echo $LISTA | tr ' ' '\n' | sort -u); do
+            [ -f "site/parquet/$f" ] && continue
+            if [ "$REL_OK" = 1 ] && [ "$LIVE_OK" = 0 ] && gh release download dados --dir release --pattern "$f" --clobber; then
+              echo "::notice::$f not built in this run — taking the dados release copy (current pipeline)"
+              cp "release/$f" site/parquet/
+            elif [ -f live_manifest.json ]; then
+              if [ "$LIVE_OK" = 0 ]; then
+                echo "::warning::$f not built in this run — taking the live copy from an older pipeline"
+                MISTO=1
               fi
-            done
-          elif ! ls site/parquet/itbi_*.parquet >/dev/null 2>&1; then
-            echo "::warning::no data built and no live manifest — splitting the live single-file parquet"
-            curl -fsSL --retry 3 -o legacy.parquet "$BASE/itbi_sp_5y.parquet"
-            python scripts/preprocess_itbi.py --repartition legacy.parquet --out-dir site/parquet
+              curl -fsSL --retry 3 -A "itbi-deploy" -o "site/parquet/$f" "$BASE/parquet/$f"
+            fi
+          done
+          if ! ls site/parquet/itbi_*.parquet >/dev/null 2>&1; then
+            echo "::error::no data built, no live copy and no dados release"
+            exit 1
           fi
           python scripts/preprocess_itbi.py --manifest site/parquet
+          # An edition with files from an older pipeline must not pass for current.
+          if [ "${MISTO:-0}" = 1 ]; then
+            python -c "import json; p = 'site/parquet/manifest.json'; m = json.load(open(p)); m['pipeline'] = 'misto'; json.dump(m, open(p, 'w'), indent=2)"
+          fi
 
       - name: Prepare site artifact
         run: |

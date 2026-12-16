@@ -10,6 +10,7 @@ slices (compra e venda, full transfer, unit-scale area) and treat offices
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import warnings
@@ -506,6 +507,18 @@ def ipca_factors() -> dict | None:
     }
 
 
+def pipeline_version() -> str:
+    """
+    Hash of the scripts that shape the per-year files (the same ones in the
+    CI cache key). The deploy uses it to tell whether a copy of a year built
+    elsewhere (the live site, the `dados` release) is current.
+    """
+    h = hashlib.sha256()
+    for name in ("download_itbi.py", "preprocess_itbi.py"):
+        h.update((ROOT / "scripts" / name).read_bytes())
+    return h.hexdigest()[:12]
+
+
 def build_manifest(out_dir: Path) -> dict:
     """
     manifest.json for every itbi_YYYY.parquet in out_dir, newest first; the
@@ -525,6 +538,7 @@ def build_manifest(out_dir: Path) -> dict:
                         "bytes": f.stat().st_size, "default": i < N_YEARS, "_dmax": dmax, "_ymax": ymax})
     manifest = {
         "generated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "pipeline": pipeline_version(),
         "max_data_transacao": max(e.pop("_dmax") for e in entries),
         "max_ano_mes_pag": max(e.pop("_ymax") for e in entries),
         "years": entries,
