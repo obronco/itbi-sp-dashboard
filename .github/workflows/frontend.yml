@@ -1,0 +1,24 @@
+name: Dashboard browser checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      matrix:
+        engine: [chromium, firefox, webkit]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: |
+          pip install duckdb
+          npm install --no-save playwright@1.66.0
+          npx playwright install --with-deps ${{ matrix.engine }}
+      - run: |
+          python tests/frontend/fixture.py "$RUNNER_TEMP/dashboard"
+          python -m http.server 8080 --bind 127.0.0.1 --directory "$RUNNER_TEMP/dashboard" &
+          node tests/frontend/browser.cjs ${{ matrix.engine }}
