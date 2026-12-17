@@ -4,6 +4,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <script src="assets/js/theme.js"></script>
   <title>Mercado Imobiliário SP · ITBI</title>
   <script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
   <script defer src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
@@ -23,12 +24,18 @@
     <div class="bar">
       <div><h1>Mercado Imobiliário SP</h1><div class="sub">ITBI<span id="data-ate"></span></div></div>
       <nav><button data-view="inicio">Buscar imóvel</button><button data-view="mapa">Explorar mapa</button><button data-view="transacoes">Transações</button></nav>
+      <button id="open-saved" disabled>★ Salvos</button>
       <a href="#sobre">Sobre os dados</a>
+      <select id="theme" aria-label="Tema" title="Tema do painel">
+        <option value="system">◐ Sistema</option>
+        <option value="light">☀ Claro</option>
+        <option value="dark">☾ Escuro</option>
+      </select>
       <span id="status" role="status" class="status loading">Preparando a busca…</span>
     </div>
     <div id="tools">
       <form id="search" role="search">
-        <input id="query" type="search" autocomplete="off" placeholder="Rua, número ou CEP" aria-label="Rua, número ou CEP" aria-controls="matches" disabled>
+        <input id="query" type="search" autocomplete="off" placeholder="Endereço, CEP ou SQL do IPTU" aria-label="Endereço, CEP ou SQL do IPTU" aria-controls="matches" disabled>
         <button class="primary">Buscar</button>
         <div id="matches" hidden></div>
       </form>
@@ -36,6 +43,11 @@
       <button id="more">Filtros</button>
     </div>
   </header>
+  <dialog id="saved" aria-labelledby="saved-title">
+    <div class="bar"><h2 id="saved-title">Endereços salvos</h2><button id="close-saved">Fechar</button></div>
+    <p>Disponíveis apenas neste navegador e neste site. As consultas usam os filtros atuais.</p>
+    <p id="saved-error" role="alert"></p><div id="saved-list"></div>
+  </dialog>
   <dialog id="drawer" aria-label="Filtros avançados"></dialog>
   <div class="layout">
     <div hidden>
@@ -170,6 +182,7 @@
     <section id="hero"><h2>Descubra por quanto os imóveis foram vendidos.</h2><p>Consulte vendas registradas na cidade de São Paulo.</p></section>
     <div id="chips"></div>
     <div class="bar"><h2 id="scope">Mercado de São Paulo</h2><div id="actions"></div></div>
+    <p id="saved-message" role="status"></p>
     <p id="basis"></p><p id="warning" role="status"></p>
     <div id="print-header">
       <h1>Transações imobiliárias (ITBI) — São Paulo</h1>
@@ -294,6 +307,7 @@
     </div>
 
     <p id="sobre" class="note">
+      Para localizar uma unidade, digite o número do cadastro (SQL) do IPTU com o dígito final, com ou sem pontuação. Se omitir zeros e restarem oito dígitos ou menos, escreva SQL antes do número. A consulta abrange apenas os anos de ITBI carregados. Endereços e unidades salvos ficam no armazenamento local do navegador.
       Fonte: <a href="https://prefeitura.sp.gov.br/web/fazenda/w/acesso_a_informacao/31501" target="_blank"
         rel="noopener">Secretaria Municipal da Fazenda — Dados das Transações Imobiliárias (ITBI)</a>.
       Cada linha corresponde a uma DTI paga no mês de referência (não necessariamente a data da transação).

@@ -7,7 +7,36 @@
   --accent: #086b62;
   --green: #086b62;
   --orange: #925500;
-  --red: #ef4444;
+  --red: #bd3030;
+  --action: #086b62;
+  --on-action: white;
+  --selection: #e2f3ef;
+  --selected-text: #07554e;
+  --focus: #147bb2;
+  --search-border: #8ba9a6;
+  color-scheme: light;
+  accent-color: var(--accent);
+}
+
+@media screen {
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #10171d;
+    --card: #19242d;
+    --border: #384b58;
+    --text: #eef5f8;
+    --muted: #b1c4cf;
+    --accent: #63daca;
+    --green: var(--accent);
+    --orange: #ffca73;
+    --red: #ff9797;
+    --action: #63daca;
+    --on-action: #082c2a;
+    --selection: #183e40;
+    --selected-text: #96f0df;
+    --focus: #79cbff;
+    --search-border: #608e91;
+  }
 }
 
 * {
@@ -275,8 +304,8 @@ header .sub {
 }
 
 .filters button {
-  background: var(--accent);
-  color: white;
+  background: var(--action);
+  color: var(--on-action);
   border: none;
   padding: 0.5rem 1.1rem;
   border-radius: 6px;

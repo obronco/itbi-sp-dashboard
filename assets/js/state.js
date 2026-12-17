@@ -1,3 +1,4 @@
+import { cadastro } from "./cadastro.js";
 const sorts = { data: "data_transacao", valor: "valor_transacao", area: "area_m2", m2: "preco_m2" };
 export function initialState(params) {
   const regional = ["raio", "centro", "dist", "sub", "bairro", "mapa"].some((k) => params.has(k));
@@ -12,6 +13,7 @@ export function initialState(params) {
   return {
     view,
     legacy,
+    cadastro: cadastro(params.get("sql")),
     exact: params.get("exato") === "1",
     block: params.get("quadra"),
     distance: [300, 500, 1000, 2000].includes(+params.get("comparar")) ? +params.get("comparar") : 500,

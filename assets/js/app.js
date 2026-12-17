@@ -1,3 +1,5 @@
+import { setupSaved } from "./saved.js";
+import { cadastro, displaySQL, unitPredicate } from "./cadastro.js";
 import { renderCharts } from "./charts.js";
 import { createMap } from "./map.js";
 import { renderFicha } from "./property.js";
@@ -256,6 +258,7 @@ let maxDataTransacao = null; // 'YYYY-MM-DD', latest deal in the data
 // CEP / logradouro / número conditions
 function addressParts(ruaSql) {
   const parts = [];
+  if (state.cadastro) parts.push(unitPredicate(state.cadastro));
   // CEP: digits only; 8 = exact, 5–7 = prefix (neighborhood-ish)
   const cepRaw = $("#f-cep").value.replace(/\D/g, "");
   if (cepRaw.length >= 8) {
@@ -293,7 +296,7 @@ let clickCenter = null;
 
 // noLocation: same filters minus every location one (address, radius,
 // region, bairro) — the city-wide benchmark for the selection
-function whereClause(ruaSql, areaExpr, radius, { noLocation = false } = {}) {
+function whereClause(ruaSql, areaExpr, radius, { noLocation = false, address = null } = {}) {
   const parts = ["1=1"];
   const periodo = $("#f-periodo").value;
   if (periodo && maxDataTransacao) {
@@ -307,7 +310,7 @@ function whereClause(ruaSql, areaExpr, radius, { noLocation = false } = {}) {
   if (!noLocation) {
     // With a radius, the address only picks the center (see refresh)
     if (radius) parts.push(radiusSql(radius));
-    else parts.push(...addressParts(ruaSql));
+    else parts.push(...(address ?? addressParts(ruaSql)));
 
     const inList = (sel) => [...$(sel).selectedOptions].map((o) => `'${esc(o.value)}'`).join(",");
     const subs = inList("#f-subpref");
@@ -514,14 +517,25 @@ function filterSummary() {
   return out;
 }
 
-// Chart.js colors are tuned for the dark page; swap ink for paper while printing
+// Update existing canvases without rerunning analytical queries.
 function setChartInk(print) {
+  const css = getComputedStyle(document.documentElement);
+  const color = (name) => css.getPropertyValue("--" + name).trim();
+  const muted = print ? "#444" : color("muted");
+  const accent = print ? "#086b62" : color("accent");
   for (const c of Object.values(charts)) {
+    const datasets = c.data.datasets;
+    if (c === charts.m2) {
+      datasets.forEach((ds, index) => {
+        ds.borderColor = ds.backgroundColor = index === 0 ? accent : muted;
+      });
+    } else if (c === charts.ts) datasets[1].borderColor = accent;
+    else if (c === charts.nat) datasets[0].borderColor = print ? "white" : color("card");
     const legend = c.options.plugins?.legend?.labels;
-    if (legend) legend.color = print ? "#222" : "#172b36";
+    if (legend) legend.color = print ? "#222" : color("text");
     for (const ax of Object.values(c.options.scales || {})) {
-      if (ax.grid && ax.grid.display !== false) ax.grid.color = print ? "#ddd" : "#dde4e8";
-      if (ax.ticks) ax.ticks.color = print ? "#444" : "#526572";
+      if (ax.grid && ax.grid.display !== false) ax.grid.color = print ? "#ddd" : color("border");
+      if (ax.ticks) ax.ticks.color = muted;
     }
     c.update("none");
   }
@@ -531,7 +545,10 @@ function preparePrint() {
   // Snapshot first, before the print relayout resizes (and clears) the map
   try {
     const snapshot = geo.snapshot();
-    if (snapshot) $("#map-print").src = snapshot;
+    if (snapshot) {
+      $("#map-print").src = snapshot;
+      $("#map-print").classList.toggle("dark-snapshot", document.documentElement.dataset.theme === "dark");
+    }
   } catch (e) {
     console.warn(e);
   }
@@ -762,6 +779,7 @@ async function refresh(generation) {
     group: $("#g-group").value,
   });
   if (generation !== state.generation) return;
+  setChartInk(printMedia.matches);
   for (const c of Object.values(charts)) {
     if (c.canvas.id === "chart-m2") continue;
     c.canvas.setAttribute(
@@ -800,7 +818,7 @@ async function refresh(generation) {
   }
   if (generation !== state.generation) return;
   writeUrlState();
-  $("#status").textContent = `${fmt(k.n)} transações`;
+  $("#status").textContent = `${fmt(k.n)} ${k.n === 1 ? "transação" : "transações"}`;
   $("#status").className = "status ok";
 }
 
@@ -938,10 +956,15 @@ const geo = createMap({
     change("mapa");
   },
 });
-let updateSuggestions, latest;
+window.addEventListener("themechange", () => {
+  setChartInk(printMedia.matches);
+  geo.themeChanged();
+});
+let updateSuggestions, latest, showSaved;
 $("#retry").onclick = () => location.reload();
 function route(ps) {
   if (state.view !== "inicio" || ps.size) ps.set("view", state.view);
+  if (state.cadastro) ps.set("sql", state.cadastro);
   if (state.exact) ps.set("exato", "1");
   if (state.block) ps.set("quadra", state.block);
   if (state.distance !== 500) ps.set("comparar", state.distance);
@@ -965,12 +988,14 @@ function clearAddress() {
   clickCenter = null;
   state.exact = false;
   state.block = null;
+  state.cadastro = "";
 }
 function choose(row) {
   clearAddress();
   $("#f-rua").value = row.logradouro || "";
   $("#f-num").value = row.numero || "";
-  $("#f-cep").value = row.cep || "";
+  $("#f-cep").value = row.logradouro ? "" : row.cep || "";
+  state.cadastro = cadastro(row.cadastro);
   state.block = row.sq;
   state.exact = !!row.logradouro;
   change(validNumber(row.numero) ? "imovel" : "transacoes");
@@ -1058,6 +1083,12 @@ function setup() {
       $("#query").focus();
     }),
   );
+  const favorite = button("☆ Salvar endereço");
+  favorite.id = "save-address";
+  favorite.hidden = true;
+  $("#actions").append(favorite);
+  showSaved = setupSaved({ $, button, choose });
+  $("#open-saved").disabled = false;
   $("#actions").append($("#btn-share"), $("#btn-print"), $("#btn-reset"));
   $("#actions").append(button("Ver transações →", () => change("transacoes")));
   const more = document.createElement("details");
@@ -1185,12 +1216,22 @@ function layout() {
   profile.hidden = $("#compare").hidden = true;
   $("#analysis").hidden = view !== "mapa";
 
-  $("#query").value = [$("#f-rua").value, $("#f-num").value].filter(Boolean).join(", ") || $("#f-cep").value;
+  showSaved(null);
+  $("#query").value = state.cadastro
+    ? "SQL " + displaySQL(state.cadastro)
+    : [$("#f-rua").value, $("#f-num").value].filter(Boolean).join(", ") || $("#f-cep").value;
 }
 function chips() {
   const box = $("#chips");
   box.replaceChildren();
   const ps = new URLSearchParams(location.search);
+  if (state.cadastro)
+    box.append(
+      button("SQL " + displaySQL(state.cadastro) + " ×", () => {
+        state.cadastro = "";
+        change();
+      }),
+    );
   for (const [key, id] of [...URL_TEXT, ...URL_MULTI, ...URL_CHECK, ["ipca", "f-ipca"]]) {
     if (!ps.has(key) || ["mapa", "top"].includes(key)) continue;
     const el = $("#" + id);
@@ -1223,13 +1264,14 @@ async function summary(k, nAtip, identity, area, build, generation) {
   const years = [...$("#f-ano").selectedOptions].map((o) => o.value);
   const missing = manifest ? years.filter((y) => !loadedYears.has(+y)) : [];
   if (!missing.length) state.page = Math.min(state.page, Math.max(1, Math.ceil(k.n / 50)));
-  const target = validNumber($("#f-num").value) && !$("#f-raio").value && !!$("#f-rua").value;
+  const target =
+    !$("#f-raio").value && (state.cadastro || (validNumber($("#f-num").value) && !!$("#f-rua").value));
   let addr;
   if (target && identity) {
     const rows = await q(
       `SELECT logradouro,numero,sq,any_value(distrito) district,median(lat) lat,median(lon) lon FROM v_base WHERE ${identity} GROUP BY 1,2,3 LIMIT 2`,
     );
-    if (rows.length === 1) addr = rows[0];
+    if (rows.length === 1 && rows[0].logradouro && validNumber(rows[0].numero)) addr = rows[0];
   }
   if (generation !== state.generation) return;
   if (state.legacy && target) state.view = addr ? "imovel" : "transacoes";
@@ -1253,10 +1295,12 @@ async function summary(k, nAtip, identity, area, build, generation) {
   if (state.view === "imovel" && !addr && !missing.length) state.view = "transacoes";
   if (document.body.dataset.view !== state.view) layout();
   const property = state.view === "imovel" && !!addr;
+  showSaved(property ? { ...addr, cadastro: state.cadastro } : null);
   writeUrlState();
   chips();
   $("#scope").textContent = property
-    ? [addr.logradouro, addr.numero, addr.district, "São Paulo"].filter(Boolean).join(", ")
+    ? [addr.logradouro, addr.numero, addr.district, "São Paulo"].filter(Boolean).join(", ") +
+      (state.cadastro ? " · SQL " + displaySQL(state.cadastro) : "")
     : state.view === "transacoes"
       ? "Transações imobiliárias"
       : $("#chips").children.length
@@ -1291,30 +1335,53 @@ async function summary(k, nAtip, identity, area, build, generation) {
   if (!property) return;
   const result = $("#comparison");
   result.textContent = "Calculando vendas próximas…";
-  if (addr.lat == null || addr.lon == null) {
+  const code = state.cadastro;
+  const stats = (table) => `SELECT count(preco_m2) n,median(preco_m2) med FROM ${table}`;
+  const groups = [{ name: code ? "Nesta unidade" : "Neste endereço", table: "filt" }];
+  if (code) {
+    const building = [
+      `logradouro='${esc(addr.logradouro)}'`,
+      `numero=${Number(addr.numero)}`,
+      `sq='${esc(addr.sq)}'`,
+    ];
+    identity = building.join(" AND ");
+    const peers = whereClause(null, area, null, { address: building });
+    const excluded = await build("peers", `(${peers}) AND sql IS NOT NULL AND NOT ${unitPredicate(code)}`);
+    if (generation !== state.generation) return;
+    groups.push({ name: "Outras unidades neste endereço", table: "peers", excluded });
+  }
+  const located = addr.lat != null && addr.lon != null;
+  if (!located && !code) {
     result.textContent = "Sem coordenadas para comparar o entorno.";
     return;
   }
-  const where = whereClause(null, area, { ...addr, m: state.distance });
-  const excluded = await build("nearby", `(${where}) AND (${identity}) IS NOT TRUE`);
+  if (located) {
+    const where = whereClause(null, area, { ...addr, m: state.distance });
+    const excluded = await build("nearby", `(${where}) AND (${identity}) IS NOT TRUE`);
+    groups.push({ name: "No entorno", table: "nearby", excluded });
+  }
   const rows = await q(
-    "SELECT count(preco_m2) n,median(preco_m2) med FROM filt UNION ALL SELECT count(preco_m2),median(preco_m2) FROM nearby",
+    groups.map((g, i) => `SELECT ${i} AS position_id, t.* FROM (${stats(g.table)}) t`).join(" UNION ALL ") +
+      " ORDER BY position_id",
   );
   if (generation !== state.generation) return;
   result.replaceChildren(
     ...rows.map((r, i) => {
       const p = document.createElement("p");
       p.textContent =
-        (i ? "No entorno" : "Neste endereço") +
+        groups[i].name +
         " · " +
         fmt(r.n) +
-        " vendas com preço · " +
+        (r.n === 1 ? " venda" : " vendas") +
+        " com preço · " +
         (r.n >= 3 ? fmtMoney(r.med) + "/m²" : "sem mediana") +
         (r.n < 5 ? " · Amostra limitada" : "") +
-        (i ? " · " + excluded + " excluídas" : "");
+        (i ? " · " + groups[i].excluded + " excluídas" : "");
       return p;
     }),
   );
+  if (!located) result.append("Sem coordenadas para comparar o entorno.");
+  if (code) result.append(button("Ver endereço completo", () => choose(addr)));
 }
 async function paginate(delta) {
   if (refreshing || !latest) return;
@@ -1346,14 +1413,22 @@ function renderRows(tbody, rows, total) {
     const details = document.createElement("details");
     details.innerHTML = "<summary>Detalhes</summary>";
     details.append(
-      [r.bairro, r.cep, r.segmento, r.ano_mes_pag, r.natureza, r.tipo_financiamento, r.sql]
+      [
+        r.bairro,
+        r.cep,
+        r.segmento,
+        r.ano_mes_pag,
+        r.natureza,
+        r.tipo_financiamento,
+        r.sql && "SQL " + displaySQL(String(r.sql).padStart(11, "0")),
+      ]
         .filter(Boolean)
         .join(" · "),
     );
     cell.append(details);
   }
   $("#tx-title").textContent = total
-    ? `${(state.page - 1) * 50 + 1}–${Math.min(total, state.page * 50)} de ${fmt(total)} transações`
+    ? `${(state.page - 1) * 50 + 1}–${Math.min(total, state.page * 50)} de ${fmt(total)} ${total === 1 ? "transação" : "transações"}`
     : "Nenhuma transação";
   $("#prev").disabled = state.page <= 1;
   $("#next").disabled = state.page * 50 >= total;

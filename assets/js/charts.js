@@ -62,11 +62,14 @@ export async function renderCharts({
   }
   if (state.view !== "transacoes" && window.Chart) {
     // Selection vs the same filters city-wide, by semester of the deal date.
-    // Semesters with < 5 priced transações are gaps; the current semester is left
+    // Semesters with fewer than three prices are gaps. The current semester is left
     // out because ITBI arrives 1–2 months after the deal.
 
     const hasLocation = wCity !== wBase;
-    const SEM_MIN_N = 5;
+    const SEM_MIN_N = 3;
+    const COMPARISON_MIN_N = 5;
+    const limited = (r) => r?.n >= SEM_MIN_N && r.n < COMPARISON_MIN_N;
+    const warning = (r) => (limited(r) ? " · Amostra limitada" : "");
     const semExpr = `year(data_transacao) * 10 + CASE WHEN month(data_transacao) <= 6 THEN 1 ELSE 2 END`;
     const [maxY, maxM] = maxDataTransacao.split("-").map(Number);
     const curSem = maxY * 10 + (maxM <= 6 ? 1 : 2);
@@ -98,6 +101,15 @@ export async function renderCharts({
         ? [{ label: "Cidade (mesmos filtros, sem localização)", by: cityBy, color: "#526572", width: 1.5 }]
         : []),
     ];
+    if (!$("#m2-sample")) {
+      const note = document.createElement("p");
+      note.id = "m2-sample";
+      note.style.color = "var(--orange)";
+      note.textContent =
+        "▲ Amostra limitada de 3 ou 4 vendas. A variação percentual considera apenas semestres com pelo menos 5 vendas em cada série.";
+      $("#m2-delta").before(note);
+    }
+    $("#m2-sample").hidden = !series.some(({ by }) => sems.some((s) => limited(by[s])));
     charts.m2 = new Chart($("#chart-m2"), {
       type: "line",
       data: {
@@ -108,7 +120,9 @@ export async function renderCharts({
           borderColor: sr.color,
           backgroundColor: sr.color,
           borderWidth: sr.width,
-          pointRadius: 3,
+          pointStyle: sems.map((s) => (limited(sr.by[s]) ? "triangle" : "circle")),
+          pointRadius: sems.map((s) => (limited(sr.by[s]) ? 6 : 3)),
+          pointHoverRadius: 7,
           spanGaps: false,
           tension: 0.2,
         })),
@@ -126,7 +140,7 @@ export async function renderCharts({
             callbacks: {
               label: (c) => {
                 const r = series[c.datasetIndex].by[sems[c.dataIndex]];
-                return `${c.dataset.label}: ${fmtMoney(c.parsed.y)} (n=${fmt(r ? r.n : 0)})`;
+                return `${c.dataset.label}: ${fmtMoney(c.parsed.y)} (n=${fmt(r ? r.n : 0)})${warning(r)}`;
               },
             },
           },
@@ -144,14 +158,22 @@ export async function renderCharts({
             sems
               .map((sem) => {
                 const row = line.by[sem];
-                return semLabel(sem) + " " + fmtMoney(val(row)) + " (" + fmt(row?.n || 0) + " vendas)";
+                return (
+                  semLabel(sem) +
+                  " " +
+                  fmtMoney(val(row)) +
+                  " (" +
+                  fmt(row?.n || 0) +
+                  " vendas)" +
+                  warning(row)
+                );
               })
               .join(", "),
         )
         .join(". "),
     );
-    // Change between the first and last semesters where the selection has data
-    const okSems = sems.filter((s) => val(selBy[s]) != null && val(cityBy[s]) != null);
+    // Both endpoints must have enough observations in both series.
+    const okSems = sems.filter((s) => selBy[s]?.n >= COMPARISON_MIN_N && cityBy[s]?.n >= COMPARISON_MIN_N);
     const pct = (a, b) => `${b >= a ? "+" : "−"}${fmt(Math.abs(100 * (b / a - 1)), 0)}%`;
     if (okSems.length >= 2) {
       const [s0, s1] = [okSems[0], okSems[okSems.length - 1]];
@@ -162,7 +184,7 @@ export async function renderCharts({
         : `${semLabel(s0)} → ${semLabel(s1)}: ${city}. Filtre um endereço, raio ou região para comparar com a cidade.`;
     } else {
       $("#m2-delta").textContent =
-        `Poucas vendas com preço por semestre (mínimo ${SEM_MIN_N}) para comparar.`;
+        `Poucas vendas com preço por semestre (mínimo ${COMPARISON_MIN_N}) para comparar.`;
     }
   }
   if (expanded && window.Chart) {
@@ -201,7 +223,7 @@ export async function renderCharts({
     FROM filt
     GROUP BY 1 ORDER BY n DESC LIMIT 8
   `);
-    const colors = ["#086b62", "#086b62", "#925500", "#ef4444", "#a855f7", "#06b6d4", "#ec4899", "#84cc16"];
+    const colors = ["#26998c", "#4789da", "#d89937", "#ef4444", "#a855f7", "#06b6d4", "#ec4899", "#84cc16"];
     charts.nat = new Chart($("#chart-nat"), {
       type: "doughnut",
       data: {

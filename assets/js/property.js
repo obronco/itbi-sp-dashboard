@@ -17,7 +17,7 @@ export async function renderFicha({ $, q, k, area, m2, fmt, fmtDateBR, fmtCompac
   $("#ficha-title").textContent =
     `Histórico deste endereço — ${addr.logradouro}, ${addr.numero}` +
     (addr.distrito ? ` · ${addr.distrito}` : "") +
-    ` · ${fmt(k.n)} vendas no filtro`;
+    ` · ${fmt(k.n)} ${k.n === 1 ? "venda" : "vendas"} no filtro`;
 
   const anos = await q(`
     SELECT year(data_transacao) AS ano, count(*) AS n,

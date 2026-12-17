@@ -1,3 +1,4 @@
+import { cadastro, displaySQL, unitPredicate } from "./cadastro.js";
 import { resolveRua } from "./search.js";
 export function setupSearch({ input, list, q, fmt, select }) {
   let timer,
@@ -44,6 +45,30 @@ export function setupSearch({ input, list, q, fmt, select }) {
       return;
     }
     list.textContent = "Buscando…";
+    const code = cadastro(raw);
+    if (code) {
+      const rows = await q(`SELECT logradouro,numero,sq,any_value(distrito) distrito,
+        arg_max(complemento,data_transacao) complemento FROM v_base WHERE ${unitPredicate(code)}
+        GROUP BY 1,2,3 ORDER BY max(data_transacao) DESC LIMIT 8`);
+      if (id !== version) return;
+      list.textContent = rows.length
+        ? ""
+        : "SQL não encontrado nos anos carregados. Confira os dígitos ou inclua anos anteriores em Filtros. A base contém apenas transações de ITBI.";
+      for (const row of rows) {
+        row.cadastro = code;
+        row.label = ["SQL " + displaySQL(code), row.logradouro, row.numero, row.complemento, row.distrito]
+          .filter(Boolean)
+          .join(" · ");
+        option(row.label, () => choose(row));
+      }
+      if (submit && rows.length === 1) choose(rows[0]);
+      else if (submit) list.querySelector("button")?.focus();
+      return;
+    }
+    if (/^SQL/i.test(raw) || (/^[0-9. -]{9,}$/.test(raw) && !/^\d{5}-\d{3}$/.test(raw))) {
+      list.textContent = "Confira o SQL do IPTU, incluindo o dígito final.";
+      return;
+    }
     const cep = /^\d{5}-?\d{0,3}$/.test(raw) ? raw.replace("-", "") : "";
     const [, street, num] = raw.match(/^(.*?)[,\s]+(\d+)$/) || [null, raw, ""];
     const match = cep ? null : await resolveRua(street, q, fmt);

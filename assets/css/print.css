@@ -1,4 +1,9 @@
 @media print {
+  /* The map snapshot may already have been captured on the dark basemap. */
+  #map-print.dark-snapshot,
+  #map-print.dark-snapshot + #map-legend .sw i {
+    filter: invert(1) hue-rotate(180deg);
+  }
   @page {
     size: A4;
     margin: 12mm;

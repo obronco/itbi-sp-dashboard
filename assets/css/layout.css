@@ -14,7 +14,7 @@ header {
   position: sticky;
   top: 0;
   z-index: 20;
-  background: white;
+  background: var(--card);
   padding: 8px 24px 16px;
 }
 main,
@@ -58,7 +58,7 @@ input {
   min-height: 44px;
   border: 1px solid var(--border);
   border-radius: 8px;
-  background: white;
+  background: var(--card);
   color: var(--text);
   padding: 8px 12px;
   min-width: 0;
@@ -70,15 +70,15 @@ select {
 button:hover,
 button[aria-current="page"],
 button[aria-pressed="true"] {
-  background: #e2f3ef;
-  color: #07554e;
+  background: var(--selection);
+  color: var(--selected-text);
 }
 button:disabled {
   opacity: 0.55;
   cursor: default;
 }
 :focus-visible {
-  outline: 3px solid #147bb2;
+  outline: 3px solid var(--focus);
   outline-offset: 2px;
 }
 nav button,
@@ -90,8 +90,8 @@ th button {
 }
 .primary,
 .primary:hover {
-  background: var(--accent);
-  color: white;
+  background: var(--action);
+  color: var(--on-action);
 }
 #tools {
   margin-top: 12px;
@@ -107,10 +107,10 @@ th button {
   position: relative;
   flex: 1;
   flex-wrap: nowrap;
-  border: 1px solid #8ba9a6;
+  border: 1px solid var(--search-border);
   padding: 4px;
   border-radius: 12px;
-  background: white;
+  background: var(--card);
 }
 #search input {
   flex: 1;
@@ -122,7 +122,7 @@ th button {
   left: 0;
   right: 0;
   padding: 8px;
-  background: white;
+  background: var(--card);
   border: 1px solid var(--border);
   border-radius: 12px;
   box-shadow: 0 12px 32px #172b361f;
@@ -164,6 +164,7 @@ small {
   margin-bottom: 12px;
 }
 dialog {
+  background: var(--card);
   margin: 0 0 0 auto;
   border: none;
   max-width: 100%;
@@ -182,7 +183,7 @@ dialog .filters {
 dialog .bar {
   position: sticky;
   top: 0;
-  background: white;
+  background: var(--card);
   padding: 8px 0;
   z-index: 2;
 }
@@ -270,7 +271,7 @@ th button {
   text-align: left;
 }
 body #loading-overlay {
-  background: #f6f8faea;
+  background: var(--bg);
   color: var(--text);
 }
 #sobre {
@@ -450,7 +451,7 @@ body #loading-overlay {
   display: none;
 }
 #regional {
-  background: white;
+  background: var(--card);
   border: 1px solid var(--border);
   padding: 12px;
   border-radius: 12px;
@@ -533,7 +534,7 @@ body:has(#query:disabled) .grid {
 body:has(#query:disabled) #kpis {
   height: 112px;
   border-radius: 12px;
-  background: linear-gradient(90deg, #e3ebee, #f8fafc, #e3ebee);
+  background: linear-gradient(90deg, var(--border), var(--card), var(--border));
 }
 body #loading-overlay:not(.hidden) {
   position: relative;
@@ -542,8 +543,8 @@ body #loading-overlay:not(.hidden) {
   flex-wrap: wrap;
   justify-content: center;
   padding: 12px;
-  background: #e5f4f0;
-  color: #11534d;
+  background: var(--selection);
+  color: var(--selected-text);
 }
 #loading-overlay .spinner {
   width: 20px;
@@ -557,5 +558,70 @@ body:has(#query:disabled) header button {
     position: static;
     max-height: none;
     overflow: visible;
+  }
+}
+#saved {
+  padding: 20px;
+}
+#saved > p,
+#saved-message:not(:empty) {
+  margin: 12px 0;
+  color: var(--muted);
+}
+#saved-list > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-top: 1px solid var(--border);
+  padding: 12px 0;
+}
+#saved-list button:first-child {
+  flex: 1;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+#open-saved,
+#save-address {
+  color: var(--accent);
+}
+#save-address[aria-pressed="true"] {
+  background: var(--selection);
+}
+@media (max-width: 600px) {
+  #open-saved {
+    font-size: 13px;
+    padding: 4px;
+  }
+  #query::placeholder {
+    font-size: 13px;
+  }
+}
+
+#theme {
+  font-size: 14px;
+  padding: 6px;
+}
+input::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+@media (max-width: 600px) {
+  #theme {
+    font-size: 13px;
+    padding: 4px;
+  }
+  header .bar > div:first-child {
+    flex: 1 0 100%;
+  }
+  header .status.ok {
+    display: none;
+  }
+}
+@media screen {
+  :root[data-theme="dark"] .maplibregl-ctrl-group {
+    background: var(--card);
+  }
+  :root[data-theme="dark"] .maplibregl-ctrl-group button span {
+    filter: invert(1);
   }
 }

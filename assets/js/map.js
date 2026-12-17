@@ -13,7 +13,9 @@ export function createMap({
   visible,
 }) {
   // ---------- Map: grid of cells aggregated in DuckDB, drawn with MapLibre ----------
-  // Sequential blue, dark (near zero, recedes into the dark basemap) → light (high)
+  const dark = () => document.documentElement.dataset.theme === "dark";
+  const basemap = () => "https://tiles.openfreemap.org/styles/" + (dark() ? "dark" : "positron");
+  // Light colors recede on the light basemap and stand out on the dark one.
   const MAP_RAMP = ["#104281", "#1c5cab", "#2a78d6", "#5598e7", "#86b6ef", "#b7d3f6", "#cde2fb"];
   const MAP_MIN_N = 3; // price metrics need a few transações per cell to mean anything
   let map = null,
@@ -56,7 +58,7 @@ export function createMap({
     try {
       map = new maplibregl.Map({
         container: "map",
-        style: "https://tiles.openfreemap.org/styles/dark",
+        style: basemap(),
         center: [-46.63, -23.6],
         zoom: 9.5,
         attributionControl: { compact: true },
@@ -85,7 +87,10 @@ export function createMap({
     geolocate.on("geolocate", (pos) => {
       pick({ lat: +pos.coords.latitude.toFixed(5), lon: +pos.coords.longitude.toFixed(5), fromGps: true });
     });
-    map.on("load", () => {
+    map.on("style.load", () => {
+      if (map.getSource("cells")) return;
+      const outline = dark() ? "#0f1419" : "#ffffff";
+      const marker = dark() ? "#e7ecf3" : "#172b36";
       map.addSource("cells", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
       // Cells go above roads/buildings but under the trailing block of labels
       // (street/place names), and fade as you zoom in where the streets matter more
@@ -110,7 +115,7 @@ export function createMap({
           id: "cells-line",
           type: "line",
           source: "cells",
-          paint: { "line-color": "#0f1419", "line-width": 0.6, "line-opacity": 0.6 },
+          paint: { "line-color": outline, "line-width": 0.6, "line-opacity": 0.6 },
         },
         firstLabel,
       );
@@ -120,7 +125,7 @@ export function createMap({
         type: "line",
         source: "radius",
         filter: ["==", "$type", "Polygon"],
-        paint: { "line-color": "#e7ecf3", "line-width": 1.5, "line-dasharray": [3, 2] },
+        paint: { "line-color": marker, "line-width": 1.5, "line-dasharray": [3, 2] },
       });
       map.addLayer({
         id: "radius-center",
@@ -129,8 +134,8 @@ export function createMap({
         filter: ["==", "$type", "Point"],
         paint: {
           "circle-radius": 5,
-          "circle-color": "#e7ecf3",
-          "circle-stroke-color": "#0f1419",
+          "circle-color": marker,
+          "circle-stroke-color": outline,
           "circle-stroke-width": 2,
         },
       });
@@ -278,7 +283,7 @@ export function createMap({
   // expensive area still shows contrast inside it. Re-run on every pan/zoom
   // (no query — just recolors the cells already fetched).
   function paintMap() {
-    if (!mapCells) return;
+    if (!mapLoaded || !mapCells) return;
     const { cells, size, metric } = mapCells;
     const b = map.getBounds();
     const visible = cells.filter((c) => {
@@ -306,6 +311,7 @@ export function createMap({
       { length: breaks.length + 1 },
       (_, i) => MAP_RAMP[breaks.length ? Math.round((i * last) / breaks.length) : last],
     );
+    if (!dark()) ramp.reverse();
     const classOf = (v) => {
       let i = 0;
       while (i < breaks.length && v >= breaks[i]) i++;
@@ -375,6 +381,12 @@ export function createMap({
   }
   return {
     update,
+    themeChanged() {
+      if (!map) return;
+      mapLoaded = false;
+      mapCells = null;
+      map.setStyle(basemap(), { diff: false });
+    },
     recenter() {
       mapLastFitW = null;
     },
