@@ -1,9 +1,9 @@
-# ITBI São Paulo — Dashboard
+# Mercado Imobiliário SP — ITBI
 
 Single-page dashboard of real-estate transactions in São Paulo with ITBI payment (official municipal data).
 
 - **Source**: [Prefeitura de São Paulo — Dados das Transações Imobiliárias (ITBI)](https://prefeitura.sp.gov.br/web/fazenda/w/acesso_a_informacao/31501)
-- **Lookback**: 2006 to today. The last 5 years load by default; older years load on demand (pick them in *Ano pagamento* or press *Carregar histórico*).
+- **Lookback**: 2006 to today. The last 5 years load by default; older years load on demand (pick them in *Ano de pagamento do ITBI* or press *Incluir anos anteriores*).
 - **Stack**: static HTML + DuckDB-WASM + Chart.js + MapLibre GL (basemap tiles from [OpenFreeMap](https://openfreemap.org/), no API key)
 - **Pipeline**: GitHub Actions downloads the yearly Excels, cleans them into one compact Parquet per year (`parquet/itbi_YYYY.parquet` + `manifest.json`), and deploys the page with its data to Cloudflare at https://re.cernum.ia.br, together with the MCP server. The page draws the most recent year first and loads the others in the background.
 
@@ -156,7 +156,7 @@ O período é inclusivo e usa a data da transação por padrão. Sem filtros, o 
 
 ## Deploy (Cloudflare)
 
-The workflow builds `site/` (index.html, parquet/, geo/), tests the MCP server, copies `site/parquet` into `parquet/` for the container image and runs `wrangler deploy` in `cloudflare/`. It needs the Workers Paid plan (Containers), the `cernum.ia.br` zone in the same account, and the repository secrets `CLOUDFLARE_API_TOKEN` (Workers, Containers, Durable Objects, and Workers Routes/DNS on the zone) and `CLOUDFLARE_ACCOUNT_ID`.
+The workflow builds `site/` (index.html, assets/, parquet/, geo/), tests the MCP server, copies `site/parquet` into `parquet/` for the container image and runs `wrangler deploy` in `cloudflare/`. It needs the Workers Paid plan (Containers), the `cernum.ia.br` zone in the same account, and the repository secrets `CLOUDFLARE_API_TOKEN` (Workers, Containers, Durable Objects, and Workers Routes/DNS on the zone) and `CLOUDFLARE_ACCOUNT_ID`.
 
 To deploy from your machine, with Docker running and a full edition in `site/` and `parquet/`:
 
@@ -193,13 +193,13 @@ The Prefeitura renames the current year's Excel every month, so `scripts/downloa
 - History (2006 … this year − 5) and the recent years are processed separately, so a DTI re-published across that boundary isn't deduplicated (rare).
 - `area_m2` / `preco_m2` use IPTU *built* area, which for condominium units includes the share of common areas and parking — so R$/m² runs below the private-area R$/m² quoted in listings. The dashboard has an optional per-building *privativa ÷ construída* factor.
 - **Distrito / subprefeitura** come from `geo/quadras_geo.parquet`: the centroid of each fiscal block (setor + quadra, the first 6 SQL digits) from the [GeoSampa](https://geosampa.prefeitura.sp.gov.br/) WFS, spatially joined to the official 96 distritos / 32 subprefeituras. ~99.95% of rows match. The raw `bairro` field is free text and empty for ~half the rows.
-- **Atypical deals** (on by default, toggle in the sidebar): rows whose R$/m² (or value, without area) is outside ⅓×–3× the median of the *current filter* for the same segment and fiscal block, judged only where that group has ≥ 5 deals — catches bulk sales booked on a single unit and symbolic values without flagging expensive neighbourhoods.
+- **Atypical deals** (on by default, toggle in Filtros): rows whose R$/m² (or value, without area) is outside ⅓×–3× the median of the *current filter* for the same segment and fiscal block, judged only where that group has ≥ 5 deals — catches bulk sales booked on a single unit and symbolic values without flagging expensive neighbourhoods.
 - **Período** filters on the transaction date, relative to the latest transaction in the data (the ITBI is paid 1–2 months after the deal, so the last months are incomplete).
 - **Raio** (300 m – 2 km) turns the address/CEP filter into a center and returns every deal around it, so other filters (segment, area, period) find comparables nearby; clicking the map picks the center instead, and the map's *locate me* button uses the device's position (never written to the shareable URL). Distance is measured to fiscal-block centroids.
 - When the filter lands on a single address, a **building sheet** shows sales per year, unit types (grouped by IPTU area, which units of one type share) and the latest sales.
-- **Exportar CSV** downloads every filtered row (not just the 100 shown), formatted for Excel pt-BR (`;` separator, decimal comma, UTF-8 BOM).
+- **Exportar CSV** downloads every filtered row (50 rows per page), formatted for Excel pt-BR (`;` separator, decimal comma, UTF-8 BOM).
 - **Seleção × cidade**: median R$/m² per semester (transaction date) of the selection vs the same filters city-wide without any location filter; semesters with < 5 priced deals are gaps and the current semester is left out (ITBI lag).
-- **Imprimir / salvar PDF**: print stylesheet (white, no sidebar) with a header listing the active filters, an optional name for who prepared it, the date and the link back to the same view; the map prints as a snapshot.
+- **Imprimir / PDF**: print stylesheet (white, no sidebar) with a header listing the active filters, an optional name for who prepared it, the date and the link back to the same view; the map prints as a snapshot.
 - All filters are mirrored in the page URL, so a filtered view can be shared as a link.
 - Exact re-published DTI rows (same property, date, value and street) are deduplicated before the parquet is written.
 - The sheets store numbers as Excel numbers (`573915.07`) and, rarely, as Brazilian-formatted text (`573.915,07`); `to_numeric` in `scripts/preprocess_itbi.py` handles both per cell. Until December 2026 it read every cell as text and dropped the decimal point, so values with cents came out 10× or 100× too large (a third of the rows; 2025 summed to R$ 2.4 trillion instead of R$ 141 billion) and *Proporção Transmitida (%)* — a percentage in every year, 0.01 = 0.01% — was misread.

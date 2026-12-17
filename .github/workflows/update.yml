@@ -166,6 +166,7 @@ jobs:
         run: |
           mkdir -p site
           cp index.html site/
+          cp -r assets site/
           mkdir -p site/geo
           cp geo/quadras_geo.parquet site/geo/
           cp cloudflare/_headers site/
