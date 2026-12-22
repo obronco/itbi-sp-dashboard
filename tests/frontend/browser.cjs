@@ -65,9 +65,12 @@ async function check(page, url) {
   assert.equal(await page.innerText("#comparison p:first-child"), own);
   assert.match(await page.innerText("#comparison p:last-child"), / 0 vendas/);
   await page.click("#more");
+  assert.equal(await page.innerText("#draft-f-mes option:checked"), "Todos os meses");
+  await page.selectOption("#draft-f-segmento", "loja");
   await page.locator("dialog input[id$=f-vmin]").fill("900000");
   await page.click("text=Cancelar");
   assert.equal(await page.inputValue("aside #f-vmin"), "");
+  assert.equal(await page.inputValue("#f-segmento"), "");
   await page.click("nav [data-view=mapa]");
   await ready();
   assert.match(await page.innerText("#map"), /indisponível/);
@@ -101,8 +104,10 @@ async function check(page, url) {
   assert.equal(page.url(), link);
   await page.click("#more");
   await page.route("**/itbi_2025.parquet", (route) => route.abort(), { times: 1 });
+  await page.selectOption("#draft-f-segmento", "apt_condominio");
   await page.click("dialog button:text('Incluir anos anteriores')");
   await page.click("text=Aplicar filtros");
+  assert.equal(await page.inputValue("#f-segmento"), "apt_condominio");
   await page.click("#load-banner button");
   await page.waitForSelector("#tx-title:text('de 120')");
   await page.click("#btn-reset");

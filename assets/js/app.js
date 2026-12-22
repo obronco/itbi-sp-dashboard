@@ -1023,6 +1023,13 @@ function openFilters() {
   const applied = $("aside");
   const draft = applied.cloneNode(true);
   copyControls(applied, draft);
+  // The live property type selector lives in the toolbar. Edit a copy until Apply.
+  const segment = $("#f-segmento");
+  const label = segment.closest("label").cloneNode(true);
+  const select = label.querySelector("select");
+  select.options[0].textContent = "Todos os tipos";
+  select.value = segment.value;
+  draft.querySelector("#f-natureza").closest("label").before(label);
   const actions = document.createElement("div");
   actions.className = "bar";
   actions.append(
@@ -1031,7 +1038,7 @@ function openFilters() {
         (key) => draft.querySelector("#draft-f-" + key).value !== $("#f-" + key).value,
       );
       if (changed) clearAddress();
-      copyControls(draft, applied);
+      copyControls(draft, document);
       if (!$("#f-ano").selectedOptions.length) {
         for (const o of $("#f-ano").options) o.selected = true;
       }
