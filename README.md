@@ -144,9 +144,21 @@ Os filtros são argumentos diretos de `resumir_transacoes` e `listar_transacoes`
 
 Use os mesmos argumentos em `listar_transacoes` para conferir as vendas. `ordenar_por` aceita `recentes`, `antigas`, `maior_valor`, `menor_valor`, `maior_brl_m2`, `menor_brl_m2`, `maior_area`, `menor_area` e, numa busca por raio, `mais_proximas`. `campos` escolhe as colunas e `formato="csv"` devolve uma tabela compacta: 100 registros de um prédio ocupam ~34 mil caracteres em JSON com todas as colunas, ~14 mil em CSV e ~3 mil em CSV com cinco colunas. Enquanto `ha_mais` for verdadeiro, envie `proximo_deslocamento` como `deslocamento` na página seguinte.
 
-`mercado_ok` exige compra e venda, transferência de 99% a 101%, área do IPTU na faixa do segmento e R$/m² entre 100 e 150.000; `motivos_exclusao` diz o que faltou. `atipico` marca R$/m² corrigido pelo IPCA fora de ⅓× a 3× a mediana das vendas de mercado da mesma quadra fiscal e segmento (com ao menos 5 vendas), a mesma regra do Explorer. `suspeita_escala` marca transferências integrais com valor declarado fora de 1/10× a 10× o valor venal de referência (mediana dessa razão: ~1,15), provável casa decimal ou zero trocado; `excluir_atipicos` tira os dois. As regras completas e as faixas de área estão em `descrever_base`.
+`mercado_ok` exige compra e venda, transferência de 99% a 101%, área do IPTU na faixa do segmento e R$/m² entre 100 e 150.000; `motivos_exclusao` diz o que faltou. `atipico` marca R$/m² corrigido pelo IPCA fora de ⅓× a 3× a mediana das vendas de mercado da mesma quadra fiscal e segmento (com ao menos 5 vendas), usando a referência pré-calculada na base inteira. `suspeita_escala` marca transferências integrais com valor declarado fora de 1/10× a 10× o valor venal de referência (mediana dessa razão: ~1,15), provável casa decimal ou zero trocado; `excluir_atipicos` tira os dois. As regras completas e as faixas de área estão em `descrever_base`.
 
 ### Comparar distritos e períodos
+
+### Reproduzir o painel pelo MCP
+
+Use `comparar_painel` para obter os indicadores, as séries semestrais de R$/m² da seleção e da cidade e o `link_painel` com os filtros aplicados. Por exemplo, para apartamentos de 60 a menos de 120 m² em Pinheiros, em reais corrigidos pelo IPCA, envie os seguintes argumentos.
+
+```json
+{"distrito":"PINHEIROS","segmento":"apt_condominio","faixas_area":[60,90],"moeda":"ipca"}
+```
+
+Os anos são os de pagamento do ITBI. Por padrão a ferramenta usa os anos iniciais do site e ativa os filtros de mercado e de atípicos. O painel recalcula a mediana por quadra e segmento dentro do recorte, com pelo menos cinco vendas. A série municipal comparativa retira a localização e usa a base sem essa exclusão. Sem localização, as duas séries coincidem. Os indicadores incluem o semestre corrente. O gráfico considera semestres encerrados pela data de transação, a partir do primeiro ano selecionado, e oculta preços com menos de três observações. Confira a edição retornada, pois o link abre os dados disponíveis no momento do acesso.
+
+Em `comparar_painel`, `listar_transacoes` e `resumir_transacoes`, use `faixas_area` com os inícios 0, 30, 40, 60, 90, 120, 200 ou 300. Cada faixa termina antes do próximo corte. A primeira exige área positiva. Como alternativa, `area_min_m2` e `area_max_m2` incluem os extremos. O parâmetro `fator_area` multiplica a área antes dos filtros e divide o preço por m². A classificação de mercado continua baseada na área original. Em `resumir_transacoes`, as dimensões `semestre` e `faixa_area_painel` permitem cruzar períodos e as oito faixas. A dimensão anterior `faixa_area` preserva os seis intervalos originais.
 
 Para obter a série trimestral de apartamentos por distrito, use `agrupar_por="trimestre"` e `segunda_dimensao="distrito"`. Para obter a referência municipal, repita a chamada apenas com `agrupar_por="trimestre"` e sem filtro geográfico. Cada linha contém a contagem, a soma dos valores, a mediana e os percentis 25 e 75 em reais e em reais por m². As contagens de valores e preços por m² válidos identificam a amostra de cada medida. A dimensão `faixa_area` permite comparar imóveis por metragem usando os intervalos publicados por `descrever_base`.
 

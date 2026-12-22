@@ -386,6 +386,12 @@ async function loadFilterOptions() {
   await refreshOptionCounts();
 }
 
+// Shared links can refer to a category missing from the first year loaded.
+function keepOption(select, value) {
+  if (value && ![...select.options].some((o) => o.value === value))
+    select.add(new Option(value, value, false, true));
+}
+
 // Tipo de transação / subprefeitura / distrito options with counts from the loaded
 // rows. Re-run once every year is in; keeps what's selected (and hidden).
 async function refreshOptionCounts() {
@@ -400,6 +406,7 @@ async function refreshOptionCounts() {
     nats
       .map((r) => `<option value="${escHtml(r.natureza)}">${escHtml(r.natureza)} (${fmt(r.c)})</option>`)
       .join("");
+  keepOption($("#f-natureza"), natSel);
   $("#f-natureza").value = natSel;
 
   const subs = await q(
@@ -412,6 +419,7 @@ async function refreshOptionCounts() {
         `<option value="${r.subpref}"${subSel.has(r.subpref) ? " selected" : ""}>${r.subpref} (${fmt(r.c)})</option>`,
     )
     .join("");
+  for (const sub of subSel) keepOption($("#f-subpref"), sub);
   const dists = await q(
     `SELECT distrito, any_value(subpref) sp, count(*) c FROM itbi WHERE distrito IS NOT NULL GROUP BY 1 ORDER BY 1`,
   );
@@ -422,6 +430,7 @@ async function refreshOptionCounts() {
         `<option value="${r.distrito}" data-sub="${r.sp}"${distSel.has(r.distrito) ? " selected" : ""}>${r.distrito} (${fmt(r.c)})</option>`,
     )
     .join("");
+  for (const dist of distSel) keepOption($("#f-distrito"), dist);
   syncDistritoOptions();
 }
 
@@ -486,11 +495,18 @@ function writeUrlState() {
 
 function readUrlState() {
   const ps = new URLSearchParams(location.search);
-  for (const [k, id] of URL_TEXT) if (ps.has(k)) document.getElementById(id).value = ps.get(k);
+  for (const [k, id] of URL_TEXT) {
+    if (!ps.has(k)) continue;
+    const control = document.getElementById(id);
+    if (k === "nat" || k === "seg") keepOption(control, ps.get(k));
+    control.value = ps.get(k);
+  }
   for (const [k, id] of URL_MULTI) {
     if (!ps.has(k)) continue;
     const vals = new Set(ps.get(k).split("|"));
-    for (const o of document.getElementById(id).options) o.selected = vals.has(o.value);
+    const control = document.getElementById(id);
+    if (k === "sub" || k === "dist") for (const value of vals) keepOption(control, value);
+    for (const o of control.options) o.selected = vals.has(o.value);
     if (id === "f-subpref") syncDistritoOptions();
   }
   if ($("#f-amin").value || $("#f-amax").value) $("#f-area").selectedIndex = -1;
@@ -586,7 +602,7 @@ window.addEventListener("afterprint", () => setChartInk(false));
 function syncDistritoOptions() {
   const subs = new Set([...$("#f-subpref").selectedOptions].map((o) => o.value));
   for (const o of $("#f-distrito").options) {
-    o.hidden = subs.size > 0 && !subs.has(o.dataset.sub);
+    o.hidden = subs.size > 0 && !!o.dataset.sub && !subs.has(o.dataset.sub);
     if (o.hidden) o.selected = false;
   }
 }

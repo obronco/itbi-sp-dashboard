@@ -189,6 +189,16 @@ jobs:
           pip install -r requirements-mcp.txt
           python -m unittest tests/test_itbi_mcp.py tests/test_preprocess.py
 
+      - name: Check numerical parity between MCP and the dashboard
+        run: |
+          npm install --no-save playwright@1.66.0
+          npx playwright install --with-deps chromium
+          PYTHONPATH=. python tests/frontend/parity.py "$RUNNER_TEMP/parity"
+          python -m http.server 18765 --bind 127.0.0.1 --directory "$RUNNER_TEMP/parity" &
+          server=$!
+          trap 'kill "$server"' EXIT
+          node tests/frontend/parity.cjs http://127.0.0.1:18765
+
       # The MCP image (Dockerfile copies parquet/) serves the same edition as the site.
       # parquet/ was already saved to the cache above, so replacing it here is safe.
       - name: Stage edition for the MCP image
@@ -210,8 +220,8 @@ jobs:
           npm run check
           npx wrangler deploy
 
-      # The live site and MCP serve the edition just built: /health, one tool
-      # call, manifest.json and a year file. Red run (and GitHub's e-mail) on
+      # The live site and MCP serve the edition just built: /health, two tool
+      # calls, manifest.json and a year file. Red run (and GitHub's e-mail) on
       # failure; a warning when the edition mixes in older-pipeline years.
       - name: Smoke test the deploy
         run: python scripts/smoke_deploy.py

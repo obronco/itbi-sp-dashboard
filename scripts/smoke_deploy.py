@@ -5,7 +5,7 @@ Post-deploy check of https://re.cernum.ia.br against the edition this run built.
 1. /health serves the same edition as site/parquet/manifest.json (waits for
    the container to start and for a container on the previous image to be
    replaced).
-2. A real MCP call (resumir_transacoes) returns rows for that edition.
+2. Both resumir_transacoes and comparar_painel serve that edition.
 3. The published manifest.json is this edition, and a year file downloads.
 4. An edition assembled with files from an older pipeline ("misto") is
    flagged as a warning in the run summary.
@@ -80,6 +80,20 @@ def main() -> int:
         print(f"::error::MCP call failed or served another edition: {json.dumps(resposta)[:500]}")
         return 1
     print(f"mcp ok ({linhas[0]['transacoes']:,} DTIs paid in {ano})")
+
+    _, corpo = pedir(f"{base}/mcp", {
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "comparar_painel", "arguments": {
+            "anos_pagamento": [max(manifest["years"], key=lambda part: part["rows"])["year"]], "faixas_area": [60, 90], "segmento": "apt_condominio",
+        }},
+    })
+    retorno = json.loads(corpo).get("result") or {}
+    painel = retorno.get("structuredContent") or {}
+    if (painel.get("edicao") != edicao or not painel.get("link_painel")
+            or not painel.get("indicadores", {}).get("transacoes")):
+        print("::error::comparar_painel did not return the current edition, a link and sales")
+        return 1
+    print("comparar_painel ok")
 
     # 3. Static files
     _, corpo = pedir(f"{base}/parquet/manifest.json")

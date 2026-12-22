@@ -206,6 +206,25 @@ class ConsultasITBI(unittest.IsolatedAsyncioTestCase):
         criar_servidor(self.pasta)
         self.assertNotEqual(banco.stat().st_mtime_ns, antes)
 
+    async def test_painel_area_semestre_e_link(self):
+        async with Client(self.server, raise_exceptions=False) as c:
+            args = dict(faixas_area=[0, 90], fator_area=0.5, moeda="ipca", somente_mercado=True)
+            resumo = (await c.call_tool("resumir_transacoes", {
+                **args, "agrupar_por": "semestre", "segunda_dimensao": "faixa_area_painel",
+            })).structured_content["resultados"][0]
+            self.assertEqual((resumo["grupo"], resumo["grupo_2"]), ("2024-S2", "0–<30"))
+            self.assertEqual(resumo["mediana_brl_m2"], 8000)
+            linha = (await c.call_tool("listar_transacoes", args)).structured_content["registros"][0]
+            self.assertEqual((linha["area_m2"], linha["brl_m2"]), (25, 8000))
+            painel = (await c.call_tool("comparar_painel", dict(**args, logradouro="R SÉ"))).structured_content
+            self.assertEqual(painel["indicadores"]["mediana_brl_m2"], 8000)
+            self.assertEqual(painel["selecao"], [])  # Venda anterior ao primeiro ano de pagamento
+            self.assertIn("area=0%7C90", painel["link_painel"])
+            self.assertIn("rua=R+S%C3%89", painel["link_painel"])
+            for invalido in [dict(faixas_area=[30], area_max_m2=50), dict(anos_pagamento=[1990]),
+                             dict(fator_area=0.1), dict(raio_m=300), dict(faixas_area=[80])]:
+                self.assertTrue((await c.call_tool("comparar_painel", invalido)).is_error)
+
     async def test_esquema_plano(self):
         async with Client(self.server) as c:
             for ferramenta in (await c.list_tools()).tools:
@@ -274,6 +293,10 @@ class ConsultasITBI(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(por_ap["AP 42 BL 3"]["motivos_exclusao"], ["nao_compra_venda"])
             self.assertEqual(por_ap["AP 42 BL 3"]["base_area"], "area_construida_iptu")
 
+            painel = (await c.call_tool("comparar_painel", {})).structured_content
+            self.assertEqual(painel["indicadores"]["atipicas_excluidas"], 1)
+            recorte = (await c.call_tool("comparar_painel", {"valor_min_brl": 300000})).structured_content
+            self.assertEqual(recorte["indicadores"]["transacoes"], 1)  # Recalcula no recorte de uma venda
             sem_atipicos = (await c.call_tool("resumir_transacoes", {"somente_mercado": True, "excluir_atipicos": True})).structured_content
             self.assertEqual(sem_atipicos["resultados"][0]["transacoes"], 5)
             bloco3 = (await c.call_tool("listar_transacoes", {"complemento_contem": "bl 3", "natureza": ["arremata"],
