@@ -1066,6 +1066,42 @@ function openFilters() {
   drawer.replaceChildren(draft);
   drawer.showModal();
 }
+function setupYearShortcut() {
+  const years = $("#f-ano");
+  if (!manifest || defaultYears().length === years.length) return;
+  const recent = new Set(defaultYears());
+  const select = document.createElement("select");
+  select.id = "quick-year";
+  select.setAttribute("aria-label", "Ano de pagamento do ITBI");
+  select.add(new Option(recent.size === 1 ? "Ano mais recente" : "Últimos " + recent.size + " anos", "recent"));
+  const available = [...years.options].map((o) => o.value);
+  select.add(new Option("Todos desde " + Math.min(...available), "all"));
+  for (const year of available) select.add(new Option("ITBI " + year, year));
+  const custom = new Option("Anos selecionados", "custom");
+  custom.disabled = true;
+  select.add(custom);
+  select.onchange = () => {
+    const value = select.value;
+    for (const o of years.options)
+      o.selected = value === "recent" ? recent.has(o.value) : value === "all" || value === o.value;
+    // A rolling transaction window would hide older payments.
+    $("#f-periodo").value = "";
+    loadYears([...years.selectedOptions].map((o) => +o.value));
+    change();
+  };
+  $("#quick").append(select);
+}
+
+function syncYearShortcut() {
+  const select = $("#quick-year");
+  if (!select) return;
+  const years = $("#f-ano");
+  const selected = [...years.selectedOptions].map((o) => o.value);
+  if (selected.length === years.length) select.value = "all";
+  else if (selected.join("|") === defaultYears().join("|")) select.value = "recent";
+  else select.value = selected.length === 1 ? selected[0] : "custom";
+}
+
 function setup() {
   // Keep the modal outside the scrolling content.
   document.body.append(drawer);
@@ -1076,6 +1112,7 @@ function setup() {
     $("#quick").append(control.closest("label"));
     control.onchange = () => change();
   }
+  setupYearShortcut();
   $("#actions").append(
     button("Nova busca", () => {
       clearAddress();
@@ -1202,6 +1239,7 @@ function setup() {
   layout();
 }
 function layout() {
+  syncYearShortcut();
   const view = state.view;
   document.body.dataset.view = view;
   $("#hero").hidden = view !== "inicio";
@@ -1222,6 +1260,7 @@ function layout() {
     : [$("#f-rua").value, $("#f-num").value].filter(Boolean).join(", ") || $("#f-cep").value;
 }
 function chips() {
+  syncYearShortcut();
   const box = $("#chips");
   box.replaceChildren();
   const ps = new URLSearchParams(location.search);

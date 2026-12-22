@@ -378,6 +378,10 @@ body #loading-overlay {
     padding: 4px;
     font-size: 14px;
   }
+  #quick-year {
+    grid-column: 1 / -1;
+    max-width: none;
+  }
   #more {
     padding: 4px;
     font-size: 14px;

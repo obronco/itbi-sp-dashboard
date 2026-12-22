@@ -107,6 +107,14 @@ async function check(page, url) {
   await page.waitForSelector("#tx-title:text('de 120')");
   await page.click("#btn-reset");
   await page.waitForSelector("#tx-title:text('de 180')");
+  await page.selectOption("#f-periodo", "6");
+  await page.selectOption("#quick-year", "2025");
+  assert.equal(await page.inputValue("#f-periodo"), "");
+  assert.match(page.url(), /ano=2025/);
+  await page.selectOption("#quick-year", "all");
+  await page.waitForSelector("#tx-title:text('de 360')");
+  await page.selectOption("#quick-year", "recent");
+  await page.waitForSelector("#tx-title:text('de 180')");
   assert.equal(await page.isDisabled("#f-ipca"), true);
   await page.evaluate(() => {
     const e = document.querySelector("#f-segmento");
