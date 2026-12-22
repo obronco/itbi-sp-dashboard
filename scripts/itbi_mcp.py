@@ -503,6 +503,15 @@ def validar_edicao(data_dir: Path):
 def criar_servidor(data_dir: Path, limites: Limites = Limites(), url_publica: str = URL_PUBLICA):
     manifest, arquivos, anos = validar_edicao(data_dir)
     geo = ROOT / "geo" / "quadras_geo.parquet"
+    ref_dir = ROOT / "ref"
+    parametros = json.loads((ref_dir / "modelo_avaliacao.json").read_text())
+    consulta_av = (ref_dir / "avaliacao/consulta.sql").read_text().replace(
+        "/*estatisticas*/", (ref_dir / "avaliacao/estatisticas.sql").read_text()).replace(
+        "/*escala*/", "t.suspeita_escala").replace("WITH entrada", """WITH
+        geo AS (SELECT * FROM read_parquet($8)),
+        entrada""").replace(
+        "t.preco_m2::DOUBLE*i.f", "t.preco_m2::DOUBLE*t.fator_ipca").replace(
+        "LEFT JOIN ipca i ON strftime(t.data_transacao,'%Y-%m')=i.ym", "")
     banco = duckdb.connect(str(preparar_banco(data_dir, manifest, arquivos, geo)), read_only=True,
                            config={"memory_limit": limites.memoria, "threads": limites.threads,
                                    # The image's data folder is read-only for the server user.
@@ -663,7 +672,7 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites(), url_publica: st
         "Antes de filtrar por endereço, use buscar_logradouro para obter a grafia cadastral da rua "
         "(por exemplo, 'rua 25 de janeiro' é R VINTE E CINCO DE JANEIRO). "
         "Para moradores, liste as últimas compras e vendas no endereço exato. Para estimar uma faixa, "
-        "confirme a área construída do IPTU e use estimar_valor; para a trajetória de uma unidade, "
+        "confirme a área construída do IPTU e use estimar_valor. Para hierarquico_v1 apresente o bloco avaliacao. Para a trajetória de uma unidade, "
         "historico_unidade. "
         "Para reproduzir o painel, use comparar_painel e inclua o link retornado. "
         "Para análises amplas ou muitos registros, use os arquivos Parquet de descrever_base.arquivos_brutos "
@@ -692,6 +701,7 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites(), url_publica: st
         return {
             **contexto,
             **cobertura,
+            "avaliacao": "estimar_valor modelo hierarquico_v1, 36 meses, apt_condominio. Legado por padrão.",
             "dtis_por_ano_pagamento": {str(p["year"]): p["rows"] for p in manifest["years"]},
             "distritos": distritos_oficiais,
             "subprefeituras": subprefeituras,
@@ -1255,6 +1265,88 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites(), url_publica: st
     def estimar_valor(logradouro: Texto | None = None, numero: Numero | None = None, sql: SqlIptu | None = None,
                       area_iptu_m2: Annotated[float, Field(gt=0, le=5000, allow_inf_nan=False)] | None = None,
                       segmento: Texto | None = None,
+                      meses: Annotated[int, Field(ge=6, le=120)] = 36,
+                      modelo: Literal["legado", "hierarquico_v1"] = "legado",
+                      quadra: Annotated[str, StringConstraints(pattern=r"^[0-9]{1,6}$")] | None = None) -> dict[str, Any]:
+        """Estimativa por SQL ou logradouro e número com área construída do IPTU.
+        Padrão legado descreve quartis. Com hierarquico_v1 (apartamentos, 36 meses),
+        apresente apenas avaliacao como previsão. Campos antigos são referência descritiva."""
+        args = (logradouro, numero, sql, area_iptu_m2, segmento, meses)
+        if modelo == "legado":
+            return estimar_legado(*args)
+        try:
+            resposta = estimar_legado(*args)
+        except ToolError as erro:
+            resposta = {**contexto, "status": "legado_indisponivel", "instrucao": str(erro)}
+        av = {"modelo": modelo, "calibracao": parametros["calibracao"], "moeda": "BRL",
+              "meses": 36, "edicao": manifest["generated"], "identidade_confirmada": bool(sql),
+              "area_fonte": "informada" if area_iptu_m2 else "cadastro" if sql else "ausente"}
+        resposta.update(avaliacao=av, apresentar="avaliacao", referencia="campos legados")
+        if meses != 36 or segmento not in (None, "apt_condominio"):
+            av.update(estado="fora_do_dominio", motivo="Somente apt_condominio em 36 meses.")
+            return resposta
+        if not ipca:
+            av.update(estado="ipca_incompleto", motivo="Verifique a série mensal do IPCA.")
+            return resposta
+        ref = min(manifest["max_ano_mes_pag"], ipca["base"])
+        corte = mes_deslocado(ref, 1) + "-01"
+        av.update(mes_referencia=ref, corte=corte)
+        janela = [mes_deslocado(ref, -i) for i in range(36)]
+        if any(int(m[:4]) not in anos for m in janela):
+            av.update(estado="particao_ausente", motivo="Falta um ano de pagamentos na janela de 36 meses.")
+            return resposta
+        if any(not ipca["factors"].get(m, 0) > 0 for m in janela):
+            av.update(estado="ipca_incompleto", motivo="Verifique a série mensal do IPCA.")
+            return resposta
+        unidade = re.sub(r"\D", "", sql).zfill(11) if sql else None
+        if unidade and len(unidade) != 11:
+            raise ToolError("SQL inválido.")
+        with conectar() as db:
+            resultado = json.loads(db.execute(consulta_av, [unidade, logradouro, numero, area_iptu_m2,
+                quadra.zfill(6) if quadra else None, corte, ipca["factors"][ref], str(geo)]).fetchone()[0])
+        if resultado["estado"] not in ("ok", "amostra_insuficiente"):
+            av.update({k: resultado[k] for k in ("estado", "alternativas", "area", "q")})
+            av["motivo"] = {
+                "escolha_quadra": "Informe uma das quadras em alternativas.",
+                "cadastro_ausente": "Sem cadastro na janela. Confirme o endereço e informe a área.",
+                "informe_area": "Informe a área construída do IPTU.",
+                "fora_do_dominio": "O cadastro não indica apartamento em condomínio.",
+                "sem_geolocalizacao": "Quadra sem centroide.",
+                "ipca_incompleto": "Índice de preço ausente.",
+            }[av["estado"]]
+            return resposta
+        av.update(resultado)
+        if av["estado"] == "amostra_insuficiente":
+            av["motivo"] = "Menos de cinco vendas elegíveis até 700 m."
+        av["brl_m2"] = av["estimativa"]
+        av["predio"] = dict(n=av["n"], mediana=av["pred"], peso=av["peso"])
+        if av["nivel"] == "mistura":
+            av["entorno"] = dict(n=av["fora300" if av["raio"] == 300 else "fora700"],
+                                  mediana=av["externo"], peso=1-av["peso"], raio_m=av["raio"])
+        av["segmento"] = "apt_condominio"
+        av["baixa_evidencia"] = av["n"] < 5
+        av["peso_entorno"] = None if av["peso"] is None else 1-av["peso"]
+        grupo = parametros["grupos"]["sql" if sql else "endereco"].get(av["grupo"])
+        if grupo and not (sql and area_iptu_m2):
+            av["historico"] = grupo
+            av["intervalos"] = {p: [av["valor_brl"]*grupo["quantis"][i] for i in idx]
+                                for p,idx in (("50",(1,2)),("80",(0,3)))}
+        else:
+            av["motivo_intervalos"] = "Grupo sem validação suficiente ou área do SQL substituída."
+        link = dict(view="imovel", modelo=modelo, edicao=manifest["generated"], quadra=av["q"],
+                    seg="apt_condominio", meses=36)
+        if unidade:
+            link.update(sql=unidade)
+        else:
+            link.update(rua=av["logradouro"], num=int(av["numero"]), exato=1)
+        if area_iptu_m2:
+            link.update(area_iptu_m2=area_iptu_m2)
+        av["link_painel"] = url_publica.rstrip("/") + "/?" + urlencode(link)
+        return resposta
+
+    def estimar_legado(logradouro: Texto | None = None, numero: Numero | None = None, sql: SqlIptu | None = None,
+                      area_iptu_m2: Annotated[float, Field(gt=0, le=5000, allow_inf_nan=False)] | None = None,
+                      segmento: Texto | None = None,
                       meses: Annotated[int, Field(ge=6, le=120)] = 36) -> dict[str, Any]:
         """Faixa indicativa de valor de um imóvel pelas vendas comparáveis: P25, mediana e P75 do R$/m²
         (corrigido pelo IPCA) vezes a área do IPTU, com os comparáveis, as exclusões e a tendência por ano.
@@ -1361,7 +1453,7 @@ def criar_servidor(data_dir: Path, limites: Limites = Limites(), url_publica: st
                                               "suspeita_escala"])
         dados = {**contexto, "predio": predio, "ultimas_vendas_nominais": historico.get("registros", [])}
         if area_iptu_m2 is not None:
-            dados["estimativa"] = estimar_valor(**predio, area_iptu_m2=area_iptu_m2, meses=24)
+            dados["estimativa"] = estimar_valor(**predio, area_iptu_m2=area_iptu_m2, meses=36)
         return (
             "Responda ao morador em português. Mostre as últimas vendas registradas com data, área e valor "
             "nominal declarado. Se houver estimativa com status ok, apresente a faixa, a mediana, o mês-base "

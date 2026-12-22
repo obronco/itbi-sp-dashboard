@@ -13,6 +13,8 @@ COPY requirements-mcp.txt .
 RUN pip install --no-cache-dir -r requirements-mcp.txt && useradd --system --uid 10001 itbi
 
 COPY scripts/itbi_mcp.py scripts/
+COPY ref/modelo_avaliacao.json ref/
+COPY ref/avaliacao/*.sql ref/avaliacao/
 COPY geo/quadras_geo.parquet geo/
 COPY parquet/ parquet/
 # The query database (geo join + street tables) is built once here, so the container starts at once.

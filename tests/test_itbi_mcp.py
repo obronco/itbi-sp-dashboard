@@ -43,6 +43,21 @@ class ConsultasITBI(unittest.IsolatedAsyncioTestCase):
         }))
         self.server = criar_servidor(self.pasta)
 
+    async def test_modelo_optativo(self):
+        async with Client(self.server) as client:
+            args = {"logradouro": "R SÉ", "numero": 10, "area_iptu_m2": 500}
+            async def estimar(**kwargs):
+                return (await client.call_tool("estimar_valor", {**args, **kwargs})).structured_content
+            antigo = await estimar()
+            self.assertEqual(antigo, await estimar(modelo="legado"))
+            self.assertNotIn("avaliacao", antigo)
+            novo = await estimar(modelo="hierarquico_v1")
+            self.assertEqual(novo["avaliacao"]["estado"], "particao_ausente")
+            self.assertEqual(antigo, {k: novo[k] for k in antigo})
+            for extras in [{"segmento": "terreno"}, {"meses": 24}]:
+                fora = await estimar(modelo="hierarquico_v1", **extras)
+                self.assertEqual(fora["avaliacao"]["estado"], "fora_do_dominio")
+
     async def test_transacao_antes_do_ano_de_pagamento(self):
         async with Client(self.server) as c:
             args = {"de": "2024-12", "ate": "2024-12", "distrito": "Sé", "logradouro_contem": "se",

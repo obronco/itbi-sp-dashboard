@@ -5,3 +5,6 @@
 !parquet
 !parquet/**
 parquet/itbi.duckdb*
+
+!ref/modelo_avaliacao.json
+!ref/avaliacao/*.sql
