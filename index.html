@@ -158,9 +158,9 @@
         </label>
       </div>
       <div class="rua-hint">Área construída do IPTU ou área privativa estimada com o fator informado.</div>
-      <label style="flex-direction:row;align-items:center;gap:0.4rem">
-        <input id="f-ipca" type="checkbox" style="width:auto" />
-        <span id="ipca-label" style="text-transform:none;letter-spacing:0;font-size:0.85rem;color:var(--text)">Valores corrigidos pelo IPCA</span>
+      <label class="ipca">
+        <input id="f-ipca" type="checkbox" />
+        <span id="ipca-label">Corrigir pelo IPCA</span>
       </label>
       <label style="flex-direction:row;align-items:center;gap:0.4rem">
         <input id="f-mercado" type="checkbox" checked style="width:auto" />
@@ -243,7 +243,8 @@
         <canvas id="chart-ts"></canvas>
       </div>
       <div class="card">
-        <h3>Mediana <span class="m2-label">R$/m² construído</span> por semestre — seleção × cidade</h3>
+        <h3><span class="m2-label">R$/m² construído</span> por semestre</h3>
+        <p class="map-legend">A linha mostra a mediana (P50). A faixa de P25 a P75 reúne os 50% centrais dos preços.</p>
         <canvas id="chart-m2"></canvas>
         <p id="m2-delta" class="map-legend"></p>
       </div>

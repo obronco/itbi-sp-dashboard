@@ -99,6 +99,21 @@ th button {
 #quick label {
   font-size: 0;
 }
+#quick .ipca {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  line-height: 1.2;
+  cursor: pointer;
+  min-height: 44px;
+}
+#f-ipca {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  min-height: 0;
+}
 #quick select {
   font-size: 15px;
   max-width: 200px;
@@ -379,7 +394,6 @@ body #loading-overlay {
     font-size: 14px;
   }
   #quick-year {
-    grid-column: 1 / -1;
     max-width: none;
   }
   #more {

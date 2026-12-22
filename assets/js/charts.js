@@ -78,7 +78,8 @@ export async function renderCharts({
     const firstSem = (selYears.length ? Math.min(...selYears) : maxY - 4) * 10 + 1;
     const semQuery = (from, where) =>
       q(`
-    SELECT ${semExpr} AS sem, median(${m2}) AS med, count(${m2}) AS n
+    SELECT ${semExpr} AS sem, quantile_cont(${m2}, 0.25) AS p25,
+           median(${m2}) AS med, quantile_cont(${m2}, 0.75) AS p75, count(${m2}) AS n
     FROM ${from}
     WHERE ${where} AND preco_m2 IS NOT NULL AND ${semExpr} >= ${firstSem} AND ${semExpr} < ${curSem}
     GROUP BY 1 ORDER BY 1`);
@@ -89,18 +90,25 @@ export async function renderCharts({
     const byS = (rows) => Object.fromEntries(rows.map((r) => [r.sem, r]));
     const selBy = byS(selSem),
       cityBy = byS(citySem);
-    const val = (r) => (r && r.n >= SEM_MIN_N ? r.med : null);
+    const val = (r, field) => (r && r.n >= SEM_MIN_N ? r[field] : null);
     const series = [
       {
-        label: hasLocation ? "Seleção" : "Cidade (mesmos filtros)",
+        label: hasLocation ? "Seleção" : "Cidade",
         by: selBy,
         color: hasLocation ? "#086b62" : "#526572",
         width: 2.5,
       },
       ...(hasLocation
-        ? [{ label: "Cidade (mesmos filtros, sem localização)", by: cityBy, color: "#526572", width: 1.5 }]
+        ? [{ label: "Cidade", by: cityBy, color: "#526572", width: 1.5 }]
         : []),
-    ];
+    ].flatMap((group) =>
+      ["med", "p25", "p75"].map((field) => ({
+        ...group,
+        groupLabel: group.label,
+        field,
+        label: group.label + " · " + (field === "med" ? "P50" : field.toUpperCase()),
+      })),
+    );
     if (!$("#m2-sample")) {
       const note = document.createElement("p");
       note.id = "m2-sample";
@@ -116,15 +124,18 @@ export async function renderCharts({
         labels: sems.map(semLabel),
         datasets: series.map((sr) => ({
           label: sr.label,
-          data: sems.map((s) => val(sr.by[s])),
+          data: sems.map((s) => val(sr.by[s], sr.field)),
           borderColor: sr.color,
           backgroundColor: sr.color,
-          borderWidth: sr.width,
+          city: hasLocation && sr.by === cityBy,
+          fill: sr.field === "p75" ? "-1" : false,
+          borderWidth: sr.field === "med" ? sr.width : 1,
+          borderDash: sr.field === "med" ? [] : [3, 3],
           pointStyle: sems.map((s) => (limited(sr.by[s]) ? "triangle" : "circle")),
-          pointRadius: sems.map((s) => (limited(sr.by[s]) ? 6 : 3)),
+          pointRadius: sr.field !== "med" ? 0 : sems.map((s) => (limited(sr.by[s]) ? 6 : 3)),
           pointHoverRadius: 7,
           spanGaps: false,
-          tension: 0.2,
+          tension: 0,
         })),
       },
       options: {
@@ -135,12 +146,32 @@ export async function renderCharts({
           x: { ticks: { color: "#526572", maxRotation: 45 }, grid: { display: false } },
         },
         plugins: {
-          legend: { labels: { color: "#172b36", boxWidth: 12 } },
+          legend: {
+            labels: {
+              color: "#172b36",
+              boxWidth: 12,
+              filter: (item) => series[item.datasetIndex].field === "med",
+            },
+            onClick: (_, item, { chart }) => {
+              const visible = !chart.isDatasetVisible(item.datasetIndex);
+              series.forEach((line, i) => {
+                if (line.by === series[item.datasetIndex].by) chart.setDatasetVisibility(i, visible);
+              });
+              chart.update();
+            },
+          },
           tooltip: {
+            filter: (item) => series[item.datasetIndex].field === "med",
             callbacks: {
               label: (c) => {
-                const r = series[c.datasetIndex].by[sems[c.dataIndex]];
-                return `${c.dataset.label}: ${fmtMoney(c.parsed.y)} (n=${fmt(r ? r.n : 0)})${warning(r)}`;
+                const line = series[c.datasetIndex];
+                const r = line.by[sems[c.dataIndex]];
+                return [
+                  `${line.groupLabel} (n=${fmt(r.n)})${warning(r)}`,
+                  `P25  ${fmtMoney(r.p25)}`,
+                  `P50  ${fmtMoney(r.med)}`,
+                  `P75  ${fmtMoney(r.p75)}`,
+                ];
               },
             },
           },
@@ -161,7 +192,7 @@ export async function renderCharts({
                 return (
                   semLabel(sem) +
                   " " +
-                  fmtMoney(val(row)) +
+                  fmtMoney(val(row, line.field)) +
                   " (" +
                   fmt(row?.n || 0) +
                   " vendas)" +
@@ -181,7 +212,7 @@ export async function renderCharts({
         city = pct(cityBy[s0].med, cityBy[s1].med);
       $("#m2-delta").textContent = hasLocation
         ? `${semLabel(s0)} → ${semLabel(s1)}: seleção ${sel}, cidade ${city} (mediana R$/m², mesmos filtros).`
-        : `${semLabel(s0)} → ${semLabel(s1)}: ${city}. Filtre um endereço, raio ou região para comparar com a cidade.`;
+        : `${semLabel(s0)} → ${semLabel(s1)}: P50 ${city}. Filtre um endereço, raio ou região para comparar com a cidade.`;
     } else {
       $("#m2-delta").textContent =
         `Poucas vendas com preço por semestre (mínimo ${COMPARISON_MIN_N}) para comparar.`;

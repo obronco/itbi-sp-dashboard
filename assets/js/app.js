@@ -217,10 +217,10 @@ async function initDuckDB() {
     await conn.query(`INSERT INTO ipca VALUES ${rows}`);
     ipcaBase = ipca.base;
     const [y, m] = ipca.base.split("-");
-    $("#ipca-label").textContent = `Valores corrigidos pelo IPCA (R$ de ${MESES[+m - 1]}/${y})`;
+    $("#ipca-label").textContent = `Corrigir pelo IPCA · ${MESES[+m - 1]}/${y}`;
   } else {
     $("#f-ipca").disabled = true;
-    $("#ipca-label").textContent = "IPCA indisponível. Valores nominais, sem correção pela inflação.";
+    $("#ipca-label").textContent = "IPCA indisponível";
   }
   await conn.query(`
     CREATE VIEW v_real AS
@@ -526,8 +526,9 @@ function setChartInk(print) {
   for (const c of Object.values(charts)) {
     const datasets = c.data.datasets;
     if (c === charts.m2) {
-      datasets.forEach((ds, index) => {
-        ds.borderColor = ds.backgroundColor = index === 0 ? accent : muted;
+      datasets.forEach((ds) => {
+        ds.borderColor = ds.city ? muted : accent;
+        ds.backgroundColor = ds.fill ? Chart.helpers.color(ds.borderColor).alpha(0.14).rgbString() : ds.borderColor;
       });
     } else if (c === charts.ts) datasets[1].borderColor = accent;
     else if (c === charts.nat) datasets[0].borderColor = print ? "white" : color("card");
@@ -1120,6 +1121,9 @@ function setup() {
     control.onchange = () => change();
   }
   setupYearShortcut();
+  const ipca = $("#f-ipca");
+  $("#quick").append(ipca.closest("label"));
+  ipca.onchange = () => change();
   $("#actions").append(
     button("Nova busca", () => {
       clearAddress();
