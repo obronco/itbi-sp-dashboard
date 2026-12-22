@@ -96,11 +96,19 @@ def main() -> int:
     print("comparar_painel ok")
 
     # 3. Static files
-    _, corpo = pedir(f"{base}/parquet/manifest.json")
-    publicado = json.loads(corpo)
-    if publicado.get("generated") != edicao:
-        print(f"::error::published manifest.json is edition {publicado.get('generated')}, expected {edicao}")
-        return 1
+    # A Cloudflare edge may still serve the previous manifest after the
+    # container switches. Check the ordinary public URL until both agree.
+    limite = time.monotonic() + args.espera
+    while True:
+        _, corpo = pedir(f"{base}/parquet/manifest.json")
+        publicado = json.loads(corpo)
+        if publicado.get("generated") == edicao:
+            break
+        if time.monotonic() >= limite:
+            print(f"::error::published manifest.json is edition {publicado.get('generated')}, expected {edicao}")
+            return 1
+        print("Waiting for the public manifest to match the MCP edition…")
+        time.sleep(10)
     arquivo = manifest["years"][0]["file"]
     status, _ = pedir(f"{base}/parquet/{arquivo}", metodo="HEAD")
     if status != 200:
