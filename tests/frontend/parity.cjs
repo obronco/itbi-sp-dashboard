@@ -11,6 +11,7 @@ async function check() {
     page.setDefaultTimeout(120000);
     await page.route(/maplibre-gl/, (route) => route.abort());
     page.on("pageerror", (e) => console.error(e));
+
     for (const c of cases) {
       const path = "/" + new URL(c.link_painel).search;
       console.log(path);
@@ -46,6 +47,22 @@ async function check() {
           });
         });
       });
+    }
+    for (const av of await (await fetch(base + "/avaliacoes.json")).json()) {
+      await page.setViewportSize({width:390,height:844});
+      await page.emulateMedia({colorScheme:"dark"});
+      await page.goto(base + "/" + new URL(av.link_painel).search);
+      await page.waitForFunction(() => document.querySelector("#avaliacao[data-resultado]") ||
+        document.querySelector("#avaliacao")?.innerText.includes("indisponível"));
+      assert.ok(await page.getAttribute("#avaliacao","data-resultado"),await page.innerText("#avaliacao"));
+      const r = JSON.parse(await page.getAttribute("#avaliacao","data-resultado"));
+      for (const k of ["modelo","calibracao","estado","nivel","n","total","raio","fora300","fora700"])
+        assert.equal(r[k],av[k],k);
+      assert.ok(Math.abs(r.valor_brl-av.valor_brl)<.01);
+      assert.ok(Math.abs(r.peso-av.peso)<1e-6);
+      await page.emulateMedia({media:"print"});
+      assert.ok(await page.isVisible("#avaliacao"));
+      await page.emulateMedia({media:"screen",colorScheme:"light"});
     }
   } finally {
     await browser.close();

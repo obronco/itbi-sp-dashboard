@@ -123,7 +123,7 @@ WHERE mercado_ok GROUP BY 1;
 
 Em clientes com suporte a prompts MCP, selecione `meu_apartamento` e informe o logradouro cadastral e o número do prédio. O agente recebe até cinco compras e vendas de apartamentos no endereço, ordenadas pela data da transação, com a metragem do IPTU e o valor declarado na ocasião.
 
-Se você também informar `area_iptu_m2` (a área construída no IPTU), o prompt chama `estimar_valor` com uma janela de 24 meses: faixa P25–P75 em reais do mês-base do IPCA, os comparáveis usados (no prédio ou, com poucas vendas, no entorno) e as exclusões. O histórico continua disponível mesmo quando há poucos comparáveis ou quando o morador só conhece a área privativa.
+Se você também informar `area_iptu_m2` (a área construída no IPTU), o prompt chama `estimar_valor` com uma janela de 36 meses: faixa P25–P75 em reais do mês-base do IPCA, os comparáveis usados (no prédio ou, com poucas vendas, no entorno) e as exclusões. O histórico continua disponível mesmo quando há poucos comparáveis ou quando o morador só conhece a área privativa.
 
 Cada registro de `listar_transacoes` traz também os dados da guia (valor venal de referência, valor financiado, padrão do IPTU; fração ideal e uso sob pedido em `campos`) e o complemento lido por heurística: `unidade`, `bloco`, `andar_provavel` e `vagas` (`"AP 132 E 3VGS"` → unidade 132, andar 13, 3 vagas). O texto original continua em `complemento`. Os filtros `unidade` e `bloco` usam essa leitura.
 
@@ -223,3 +223,31 @@ The Prefeitura renames the current year's Excel every month, so `scripts/downloa
 
 Raw data © Prefeitura do Município de São Paulo.  
 This processing pipeline and dashboard code are provided as-is for transparency and research use.
+
+### Avaliação individual optativa
+
+Na ficha, informe a área construída do IPTU e selecione **Avaliar**. No MCP, use
+`estimar_valor(modelo="hierarquico_v1", logradouro=..., numero=..., area_iptu_m2=...)`
+ou `estimar_valor(modelo="hierarquico_v1", sql=...)`. O bloco `avaliacao` contém
+a previsão em `valor_brl` e `brl_m2` quando `estado="ok"`. Nos demais estados, confira
+`motivo` e, se houver, `alternativas` para informar `quadra`. Os campos externos
+continuam a descrever o método legado, inclusive `valor_estimado_brl` e os quartis.
+Omitir `modelo` ou usar `legado` mantém a chamada antiga. O link abre a edição
+disponível no painel e pode exibir dados mais recentes.
+
+A versão 1 atende apartamentos em condomínio em São Paulo, com janela fixa de
+36 meses e tolerância de área de ±25%. O cadastro vem da última declaração
+válida na janela. A consulta sem SQL pode incluir a própria unidade. O IPCA
+leva os preços ao mês anterior ao corte. As faixas de 50% e 80% refletem
+erros retrospectivos por grupo. Uma única venda no endereço requer cautela.
+Veja [o estudo e as limitações](docs/plano-avaliacao-hierarquica.md).
+
+Sirva a raiz com `python3 -m http.server 8001 --bind 127.0.0.1` após preparar
+os dados. Inclua `ref/modelo_avaliacao.json` e `ref/avaliacao/*.sql` junto ao
+painel e ao servidor. Atualizações mensais preservam os parâmetros. Para
+monitorar uma edição, gere as previsões com `scripts/calibrar_avaliacao.py`
+usando `--inicio` e `--fim` (exclusivo) no primeiro dia do mês e rode
+`scripts/monitorar_avaliacao.py DIRETORIO_IMPRESSO` no ambiente de análise.
+Não copie resultados individuais para o site. Uma nova calibração requer
+versão própria e revisão do relatório. Para reverter, use o legado e
+reimplante o commit anterior com os mesmos dados no site e no contêiner.

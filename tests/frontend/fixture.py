@@ -10,6 +10,7 @@ root = Path(sys.argv[1])
 root.mkdir(exist_ok=False)
 shutil.copy("index.html", root)
 shutil.copytree("assets", root / "assets")
+shutil.copytree("ref", root / "ref")
 (root / "geo").mkdir()
 data = root / "parquet"
 data.mkdir()

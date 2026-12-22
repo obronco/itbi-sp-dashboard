@@ -16,10 +16,12 @@ Exits 1 on any failure, so the run turns red and GitHub notifies.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import time
 import urllib.request
+from urllib.parse import parse_qs, urlsplit
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -95,6 +97,38 @@ def main() -> int:
         return 1
     print("comparar_painel ok")
 
+    # Never log addresses or cadastral identifiers from these calls.
+    def chamar(nome, argumentos):
+        _, body = pedir(f"{base}/mcp", {
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": nome, "arguments": argumentos},
+        })
+        return json.loads(body).get("result", {}).get("structuredContent") or {}
+
+    vendas = chamar("listar_transacoes", {
+        "segmento": "apt_condominio", "somente_mercado": True, "limite": 20,
+        "campos": ["logradouro", "numero", "area_m2"], "ate": manifest["ipca"]["base"],
+    })
+    for venda in vendas.get("registros", []):
+        if not (venda.get("numero") and venda.get("logradouro") and venda.get("area_m2")):
+            continue
+        args_av = dict(logradouro=venda["logradouro"], numero=venda["numero"], area_iptu_m2=venda["area_m2"])
+        av = chamar("estimar_valor", dict(args_av, modelo="hierarquico_v1")).get("avaliacao", {})
+        if av.get("estado") != "ok":
+            continue
+        link = urlsplit(av.get("link_painel", ""))
+        query = parse_qs(link.query)
+        antigo = chamar("estimar_valor", args_av)
+        if (av.get("edicao") == edicao and av.get("modelo") == "hierarquico_v1"
+                and av.get("calibracao") == "2025-v1" and query.get("modelo") == [av["modelo"]]
+                and query.get("edicao") == [edicao] and query.get("view") == ["imovel"]
+                and link.netloc == urlsplit(base).netloc and "avaliacao" not in antigo
+                and antigo.get("status") == "ok" and isinstance(antigo.get("valor_estimado_brl"), dict)):
+            break
+    else:
+        print("::error::estimar_valor did not return both versions with matching edition and link")
+        return 1
+
     # 3. Static files
     # A Cloudflare edge may still serve the previous manifest after the
     # container switches. Check the ordinary public URL until both agree.
@@ -114,6 +148,11 @@ def main() -> int:
     if status != 200:
         print(f"::error::{arquivo} answered HTTP {status}")
         return 1
+    for relative in ("ref/modelo_avaliacao.json", "ref/avaliacao/consulta.sql", "ref/avaliacao/estatisticas.sql"):
+        _, body = pedir(f"{base}/{relative}")
+        if hashlib.sha256(body).digest() != hashlib.sha256((ROOT/relative).read_bytes()).digest():
+            print(f"::error::Arquivo divergente no painel: {relative}")
+            return 1
     print(f"files ok ({arquivo})")
 
     # 4. Data provenance

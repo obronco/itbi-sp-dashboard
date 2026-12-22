@@ -202,15 +202,22 @@ async function check(page, url) {
   await ready();
   await page.click("nav [data-view=transacoes]");
   await page.waitForSelector("#tx-title:text('de 1 transação')");
+  await page.goto(url + "?view=imovel&rua=AV+PAULISTA&num=671&exato=1");
+  await page.fill("#avaliacao input","100");
+  await page.press("#avaliacao input","Enter");
+  await page.waitForSelector("#avaliacao div:text('IPCA')");
+  assert.equal(new URL(page.url()).searchParams.get("area_iptu_m2"), "100");
+  await page.goBack();
+  await page.waitForFunction(() => document.querySelector("#avaliacao input")?.value === "");
   assert.deepEqual(errors, []);
 }
 
 module.exports = check;
 if (require.main === module)
   (async () => {
-    const browser = await playwright[process.argv[2] || "chromium"].launch();
+    const browser = await playwright[process.argv[2] || "chromium"].launch({ executablePath: process.argv[2] === "chromium" ? process.env.CHROME : process.argv[2] === "webkit" ? process.env.WEBKIT : undefined });
     try {
-      await check(await browser.newPage(), "http://127.0.0.1:8080/");
+      await check(await browser.newPage(), process.env.ITBI_TEST_URL || "http://127.0.0.1:8080/");
     } finally {
       await browser.close();
     }
