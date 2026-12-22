@@ -47,7 +47,9 @@ async function check(page, url) {
   await checkTheme("light");
   assert.equal(await chartInk(), "#526572");
   const input = page.locator("#query");
+  assert.ok(await page.isVisible("#hero"));
   await input.fill("Rua inexistente xyzxyz");
+  assert.ok(await page.isHidden("#hero"));
   await page.waitForSelector("#matches:text('Nenhum')");
   await input.fill("Paulista 700");
   await page.waitForSelector("#matches button:nth-child(2)");
@@ -57,6 +59,11 @@ async function check(page, url) {
   await page.keyboard.press("Enter");
   await page.waitForSelector("#comparison p");
   await ready();
+  await page.setViewportSize({ width: 360, height: 900 });
+  assert.ok(await page.locator("#chips button").evaluateAll((items) =>
+    items.length > 1 && items.every((item) => item.offsetTop === items[0].offsetTop)));
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.setViewportSize({ width: 1920, height: 900 });
   const own = await page.innerText("#comparison p:first-child");
   assert.match(own, /60 vendas.*5\.000/);
   assert.match(await page.innerText("#comparison p:last-child"), /60 vendas.*6\.000/);

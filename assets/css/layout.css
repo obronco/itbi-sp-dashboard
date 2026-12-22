@@ -174,9 +174,23 @@ small {
   color: var(--orange);
   font-weight: 600;
 }
+body:has(#query:not(:placeholder-shown)) #hero,
+#hero:has(+ #chips:not(:empty)) {
+  display: none;
+}
+#chips:not(:empty) {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  gap: 6px;
+  padding: 3px;
+  margin-bottom: 6px;
+}
 #chips button {
+  flex: none;
+  white-space: nowrap;
+  min-height: 34px;
+  padding: 4px 10px;
   font-size: 14px;
-  margin-bottom: 12px;
 }
 dialog {
   background: var(--card);

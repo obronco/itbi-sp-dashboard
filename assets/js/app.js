@@ -1246,7 +1246,6 @@ function setup() {
     scheduleRefresh();
   };
   updateSuggestions = setupSearch({ input: $("#query"), list: $("#matches"), q, fmt, select: choose });
-  if (innerWidth > 900 && state.view === "inicio") $("#query").focus();
   layout();
 }
 function layout() {
