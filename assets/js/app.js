@@ -1,3 +1,4 @@
+import { avaliar } from "./avaliacao.js";
 import { areaCondition, bands, setupAreaDraft } from "./area.js";
 import { setupSaved } from "./saved.js";
 import { cadastro, displaySQL, unitPredicate } from "./cadastro.js";
@@ -660,6 +661,12 @@ let cache, lastExprs;
 async function refresh(generation) {
   $("#status").textContent = "Atualizando…";
   $("#status").className = "status loading";
+  if (state.view === "imovel" && state.modelo === "hierarquico_v1" && manifest && ipcaBase) {
+    const end = [manifest.max_ano_mes_pag, ipcaBase].sort()[0];
+    const year = Number(end.slice(0,4));
+    await loadYears([year,year-1,year-2,...(end.endsWith("-12") ? [] : [year-3])]);
+    if (generation !== state.generation) return;
+  }
   const rua = state.exact
     ? { sql: null, hint: "Endereço selecionado" }
     : await resolveRua($("#f-rua").value, q, fmt);
@@ -987,6 +994,11 @@ let updateSuggestions, latest, showSaved;
 $("#retry").onclick = () => location.reload();
 function route(ps) {
   if (state.view !== "inicio" || ps.size) ps.set("view", state.view);
+  if (state.view === "imovel" && state.modelo) {
+    ps.set("modelo", state.modelo);
+    if (state.areaAlvo) ps.set("area_iptu_m2", state.areaAlvo);
+    if (state.edicao) ps.set("edicao", state.edicao);
+  }
   if (state.cadastro) ps.set("sql", state.cadastro);
   if (state.exact) ps.set("exato", "1");
   if (state.block) ps.set("quadra", state.block);
@@ -1007,6 +1019,7 @@ function change(view = state.view, reset = true) {
   scheduleRefresh();
 }
 function clearAddress() {
+  state.areaAlvo = state.modelo = state.edicao = "";
   for (const id of ["rua", "num", "cep", "raio"]) $("#f-" + id).value = "";
   clickCenter = null;
   state.exact = false;
@@ -1224,7 +1237,7 @@ function setup() {
   );
   profile.insertAdjacentHTML(
     "afterend",
-    `<section class="card full" id="compare"><h3>Comparar com o entorno
+    `<section class="card full" id="avaliacao" hidden></section><section class="card full" id="compare"><h3>Comparar com o entorno
   <select id="distance" aria-label="Raio do entorno"><option value="300">300 m</option><option value="500">500 m</option><option value="1000">1 km</option><option value="2000">2 km</option></select></h3>
   <div id="comparison"></div><small>Área construída · Distâncias aproximadas pelos centros das quadras fiscais. Um endereço pode reunir várias torres.</small></section>`,
   );
@@ -1303,7 +1316,7 @@ function layout() {
     );
   transactions.hidden = view !== "transacoes";
   mapCard.hidden = trend.hidden = view === "transacoes";
-  profile.hidden = $("#compare").hidden = true;
+  profile.hidden = $("#avaliacao").hidden = $("#compare").hidden = true;
   $("#analysis").hidden = view !== "mapa";
 
   showSaved(null);
@@ -1374,6 +1387,12 @@ async function summary(k, nAtip, identity, area, build, generation) {
     const rows = await q(
       `SELECT logradouro,numero,sq,any_value(distrito) district,median(lat) lat,median(lon) lon FROM v_base WHERE ${identity} GROUP BY 1,2,3 LIMIT 2`,
     );
+    if (state.cadastro && rows.length > 1 && state.modelo === "hierarquico_v1") {
+      const [last] = await q(`SELECT logradouro,numero,sq,distrito district,lat,lon FROM itbi
+        WHERE ${unitPredicate(state.cadastro)} AND area_m2>0 AND numero>0 AND logradouro IS NOT NULL
+        ORDER BY data_transacao DESC,ano_mes_pag DESC LIMIT 1`);
+      addr = last;
+    }
     if (rows.length === 1 && rows[0].logradouro && validNumber(rows[0].numero)) addr = rows[0];
   }
   if (generation !== state.generation) return;
@@ -1426,7 +1445,7 @@ async function summary(k, nAtip, identity, area, build, generation) {
     .filter(Boolean)
     .join(" · ");
   $("#warning").textContent = !k.n
-    ? "Nenhuma venda. Limpe os filtros ou inclua anos anteriores."
+    ? property ? "Nenhuma venda nos filtros. A avaliação usa o histórico independente de 36 meses." : "Nenhuma venda. Limpe os filtros ou inclua anos anteriores."
     : k.n < 5
       ? "Amostra limitada. Consulte as vendas individuais."
       : target && !addr
@@ -1434,7 +1453,10 @@ async function summary(k, nAtip, identity, area, build, generation) {
         : "";
   $("#kpis").hidden = property && k.n < 3;
   for (const table of ["#ficha-anos", "#ficha-tipos"]) $(table).parentElement.hidden = property && k.n < 3;
-  $("#compare").hidden = !property;
+  $("#avaliacao").hidden = $("#compare").hidden = !property;
+  const root = $("#avaliacao");
+  delete root.dataset.resultado;
+  if (property) avaliar({ root, state, addr, manifest, ipcaFetch, conn, loadedYears, loadYears, change });
   if (!property) return;
   const result = $("#comparison");
   result.textContent = "Calculando vendas próximas…";

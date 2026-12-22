@@ -693,3 +693,7 @@ input::placeholder {
     filter: invert(1);
   }
 }
+#avaliacao form { display:flex; flex-wrap:wrap; gap:.5rem; align-items:end }
+#avaliacao input { width:8rem; max-width:100% }
+#avaliacao { overflow-wrap:anywhere }
+#avaliacao strong { font-size:1.35rem }

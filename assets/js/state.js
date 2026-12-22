@@ -13,6 +13,7 @@ export function initialState(params) {
   return {
     view,
     legacy,
+    modelo: params.get("modelo"), areaAlvo: params.get("area_iptu_m2"), edicao: params.get("edicao"),
     cadastro: cadastro(params.get("sql")),
     exact: params.get("exato") === "1",
     block: params.get("quadra"),

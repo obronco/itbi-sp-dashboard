@@ -155,3 +155,4 @@
     max-width: none;
   }
 }
+@media print { #avaliacao form, #avaliacao details { display:none } #avaliacao { break-inside:avoid } }

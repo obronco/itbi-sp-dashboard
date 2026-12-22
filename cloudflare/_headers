@@ -13,3 +13,5 @@
 /geo/*
   Access-Control-Allow-Origin: *
   Cache-Control: public, max-age=86400
+/ref/*
+  Cache-Control: no-cache
