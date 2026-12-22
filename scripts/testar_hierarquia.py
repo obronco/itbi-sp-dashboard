@@ -13,19 +13,26 @@ JANELAS = (6, 12, 18, 36)
 PESOS = (0, 0.25, 0.5, 1, 2, 4, 8, 16)
 
 
-def preparar(db, fatores):
-    db.execute("""
+def preparar(db, fatores, versao=False):
+    arquivos = sorted(str(p) for p in PASTA.glob("itbi_*.parquet"))
+    escala = "false"
+    if versao and "valor_venal" in db.read_parquet(arquivos, union_by_name=True).columns:
+        escala = """is_transferencia_total AND valor_venal>0 AND proporcao_pct>0
+            AND valor_transacao/(valor_venal*proporcao_pct/100) NOT BETWEEN 0.1 AND 10"""
+    predio = ("hash(strip_accents(upper(logradouro)),numero)" if versao else
+              "dense_rank() OVER (ORDER BY strip_accents(upper(logradouro)),numero)")
+    db.execute(f"""
         CREATE TEMP TABLE vendas AS
-        SELECT row_number() OVER () id, dense_rank() OVER (ORDER BY strip_accents(upper(logradouro)),numero) predio,
+        SELECT row_number() OVER () id, {predio} predio,
             lpad(sql,11,'0') unidade, substr(lpad(sql,11,'0'),1,6)::INT q,
             data_transacao::DATE dia, (ano_mes_pag||'-01')::DATE pago,
             area_m2 area, preco_m2 preco, preco_m2*fator corrigido, valor_transacao*fator/area_m2 referencia,
-            numero > 0 AND numero<>99999 AND logradouro IS NOT NULL AS endereco
+            ({escala}) IS TRUE AS suspeita, numero > 0 AND numero<>99999 AND logradouro IS NOT NULL AS endereco
         FROM read_parquet($arquivos, union_by_name=true)
         JOIN (SELECT unnest($meses) mes, unnest($indices) fator) i ON strftime(data_transacao,'%Y-%m')=i.mes
         WHERE mercado_ok AND segmento='apt_condominio' AND preco_m2>0 AND sql IS NOT NULL
           AND data_transacao < $fim
-    """, {"fim": FIM.date(), "arquivos": sorted(str(p) for p in PASTA.glob("itbi_*.parquet")),
+    """, {"fim": FIM.date(), "arquivos": arquivos,
           "meses": list(fatores), "indices": list(fatores.values())})
     # Same distance approximation as the server. Grid limits the candidate block pairs.
     db.execute("""
@@ -199,7 +206,9 @@ def executar(gerador, nome):
     INICIO, FIM = map(pd.Timestamp, (args.inicio,args.fim))
     SEMENTE = args.semente
     edicao = json.loads((PASTA/'manifest.json').read_text())['generated']
-    h = hashlib.sha256()
+    h = hashlib.sha256(duckdb.__version__.encode())
+    if nome != 'original':
+        h.update((Path(__file__).resolve().parents[1]/'ref/avaliacao/estatisticas.sql').read_bytes())
     for arq in [*sorted(PASTA.glob('itbi_*.parquet')), PASTA/'manifest.json', PASTA/'ipca.json',
                 ROOT/'geo/quadras_geo.parquet',Path(__file__),Path(gerador.__code__.co_filename)]:
         h.update(arq.read_bytes())
