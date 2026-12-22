@@ -13,6 +13,32 @@ async function check(page, url) {
   await page.waitForSelector("#kpis .value");
   await ready();
   assert.equal(await page.innerText("#kpis .value"), "180");
+  const area = page.locator("#quick-area");
+  const applyArea = async () => {
+    await page.click("#drawer button.primary");
+    await ready();
+  };
+  await area.click();
+  await page.click(".area-choices button:first-child");
+  await page.click(".area-choices button:nth-child(5)");
+  await applyArea();
+  await page.waitForSelector("#chips button:nth-child(2)");
+  assert.equal(new URL(page.url()).searchParams.get("area"), "0|90");
+  assert.equal(await page.innerText("#kpis .value"), "180");
+  await page.reload();
+  await page.waitForSelector("#chips button:nth-child(2)");
+  await page.click("#chips button:nth-child(2)");
+  await page.waitForSelector("#kpis .value:text-is('0')");
+  await area.click();
+  await page.fill("#draft-f-amin", "100");
+  await page.fill("#draft-f-amax", "100");
+  await applyArea();
+  await page.waitForSelector("#kpis .value:text-is('180')");
+  assert.equal(new URL(page.url()).searchParams.has("area"), false);
+  await area.click();
+  await page.click("#drawer .clear-area");
+  await applyArea();
+  await page.waitForSelector("#hero");
   const theme = page.locator("#theme");
   const checkTheme = async (expected) => {
     await page.waitForFunction((value) => document.documentElement.dataset.theme === value, expected);

@@ -22,4 +22,5 @@ jobs:
           python tests/frontend/fixture.py "$RUNNER_TEMP/dashboard"
           python -m http.server 8080 --bind 127.0.0.1 --directory "$RUNNER_TEMP/dashboard" &
           node tests/frontend/semesters.mjs
+          node tests/frontend/years.mjs
           node tests/frontend/browser.cjs ${{ matrix.engine }}

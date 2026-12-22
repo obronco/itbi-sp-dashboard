@@ -1,3 +1,4 @@
+import { areaCondition, bands, setupAreaDraft } from "./area.js";
 import { setupSaved } from "./saved.js";
 import { cadastro, displaySQL, unitPredicate } from "./cadastro.js";
 import { renderCharts } from "./charts.js";
@@ -5,7 +6,7 @@ import { createMap } from "./map.js";
 import { renderFicha } from "./property.js";
 import { exportCsv } from "./exports.js";
 import { resolveRua, RUA_STOPWORDS } from "./search.js";
-import { addParquet } from "./database.js";
+import { appendYears, importParquets } from "./database.js";
 import { materialize } from "./queries.js";
 import { initialState, ordering, safe } from "./state.js";
 
@@ -71,9 +72,7 @@ function initialYears(m) {
   return (pick.length ? pick : m.years.filter(isDefaultYear)).sort((a, b) => b.year - a.year);
 }
 
-// Register a parquet buffer and create/append to the itbi table, joined to the region lookup
-// Load years into the table one batch at a time (batches queue up), with a
-// progress banner, refreshing the page after each year
+// Serialize batches so overlapping requests cannot insert the same year twice.
 let loadQueue = Promise.resolve();
 function loadYears(years) {
   loadQueue = loadQueue.then(() => loadYearsNow(years)).catch(console.error);
@@ -87,38 +86,36 @@ async function loadYearsNow(years) {
   const banner = $("#load-banner");
   banner.classList.remove("err");
   const failed = [];
-  const show = (current) => {
-    const parts = todo.map((e) =>
-      loadedYears.has(e.year)
-        ? `${e.year} ✓`
-        : e.year === current
-          ? `<b>${e.year}…</b>`
-          : failed.includes(e.year)
-            ? `${e.year} ✗`
-            : `${e.year}`,
-    );
-    banner.innerHTML = `Exibindo dados parciais. Carregando anos anteriores… ${parts.join(" · ")} — os números abaixo ainda não incluem todos os anos selecionados.`;
-    banner.hidden = false;
+  let finished = 0;
+  const progress = () => {
+    banner.textContent = `Exibindo dados parciais. Baixando anos anteriores… ${finished}/${todo.length}`;
   };
-  // fetch the batch in parallel, add the years in order as they arrive
-  const bufs = todo.map((e) => fetchBuf(DATA_URL + e.file));
-  bufs.forEach((pr) => pr.catch(() => {})); // failures are reported below, in order
-  for (const [i, e] of todo.entries()) {
-    show(e.year);
+  banner.hidden = false;
+  progress();
+  const downloads = await Promise.allSettled(todo.map(async (e) => {
     try {
-      await addParquet(db, conn, await bufs[i], e.file, false);
-      loadedYears.add(e.year);
-      await buildRuaWords();
-      updateSuggestions?.();
-    } catch (err) {
-      console.error(err);
-      failed.push(e.year);
+      const buf = await fetchBuf(DATA_URL + e.file);
+      await db.registerFileBuffer(e.file, new Uint8Array(buf));
+    } finally {
+      finished++;
+      progress();
     }
+  }));
+  const ready = todo.filter((e, i) => {
+    if (downloads[i].status === "fulfilled") return true;
+    console.error(downloads[i].reason);
+    failed.push(e.year);
+    return false;
+  });
+  banner.textContent = "Exibindo dados parciais. Integrando anos anteriores…";
+  await appendYears(conn, ready, loadedYears, failed);
+  if (todo.some((e) => loadedYears.has(e.year))) {
     markLoadedYears();
+    await buildRuaWords();
+    updateSuggestions?.();
+    await refreshOptionCounts();
     scheduleRefresh();
   }
-  await refreshOptionCounts();
-  scheduleRefresh();
   if (failed.length) {
     banner.textContent = `Não foi possível carregar ${failed.join(", ")} — os números abaixo não incluem ${failed.length > 1 ? "esses anos" : "esse ano"}. Recarregue a página para tentar de novo.`;
     banner.classList.add("err");
@@ -193,7 +190,9 @@ async function initDuckDB() {
   }
 
   msg.textContent = "Organizando vendas…";
-  await addParquet(db, conn, buf, first ? first.file : "itbi.parquet", true);
+  const file = first ? first.file : "itbi.parquet";
+  await db.registerFileBuffer(file, new Uint8Array(buf));
+  await importParquets(conn, [file], true);
   if (first) loadedYears.add(first.year);
 
   // useful indexes-ish via views
@@ -334,6 +333,8 @@ function whereClause(ruaSql, areaExpr, radius, { noLocation = false, address = n
   if (vmin !== "") parts.push(`valor_transacao >= ${+vmin}`);
   const vmax = $("#f-vmax").value;
   if (vmax !== "") parts.push(`valor_transacao <= ${+vmax}`);
+  const areaFilter = areaCondition(areaExpr, [...$("#f-area").selectedOptions].map((o) => o.value));
+  if (areaFilter) parts.push(areaFilter);
   const amin = $("#f-amin").value;
   if (amin !== "") parts.push(`${areaExpr} >= ${+amin}`);
   const amax = $("#f-amax").value;
@@ -444,6 +445,7 @@ const URL_TEXT = [
   ["raio", "f-raio"],
 ];
 const URL_MULTI = [
+  ["area", "f-area"],
   ["sub", "f-subpref"],
   ["dist", "f-distrito"],
   ["ano", "f-ano"],
@@ -491,6 +493,7 @@ function readUrlState() {
     for (const o of document.getElementById(id).options) o.selected = vals.has(o.value);
     if (id === "f-subpref") syncDistritoOptions();
   }
+  if ($("#f-amin").value || $("#f-amax").value) $("#f-area").selectedIndex = -1;
   for (const [k, id] of URL_CHECK) if (ps.get(k) === "0") document.getElementById(id).checked = false;
   if (ps.get("ipca") === "1" && !$("#f-ipca").disabled) $("#f-ipca").checked = true;
   const [clat, clon] = (ps.get("centro") || "").split(",").map(Number);
@@ -509,7 +512,8 @@ function filterSummary() {
     if (el.type === "checkbox") v = el.checked ? "sim" : "";
     else if (el.multiple) {
       const sel = [...el.selectedOptions];
-      if (sel.length && sel.length < el.options.length) v = sel.map((o) => o.value).join(", ");
+      if (el.id === "f-area") v = sel.map((o) => o.textContent).join(", ");
+      else if (sel.length && sel.length < el.options.length) v = sel.map((o) => o.value).join(", ");
     } else if (el.tagName === "SELECT") v = el.selectedIndex > 0 ? el.selectedOptions[0].textContent : "";
     else v = el.value.trim();
     if (v) out.push(el.type === "checkbox" ? label.textContent.trim() : `${name}: ${v}`);
@@ -827,6 +831,7 @@ async function main() {
   try {
     await initDuckDB();
     await loadFilterOptions();
+    for (const { min, label } of bands) $("#f-area").add(new Option(label, String(min)));
     readUrlState();
     setup();
     $("#loading-overlay").classList.add("hidden");
@@ -866,6 +871,7 @@ function resetControls() {
   $("#f-vmax").value = "";
   $("#f-fator").value = "";
   $("#f-periodo").value = "";
+  $("#f-area").selectedIndex = -1;
   $("#f-amin").value = "";
   $("#f-amax").value = "";
   $("#f-mercado").checked = true;
@@ -1020,7 +1026,7 @@ function copyControls(from, to) {
     else target.value = el.value;
   }
 }
-function openFilters() {
+function openFilters(areaOnly = false) {
   const applied = $("aside");
   const draft = applied.cloneNode(true);
   copyControls(applied, draft);
@@ -1031,10 +1037,19 @@ function openFilters() {
   select.options[0].textContent = "Todos os tipos";
   select.value = segment.value;
   draft.querySelector("#f-natureza").closest("label").before(label);
+  const areaPanel = draft.querySelector(".area-panel");
+  const validateArea = setupAreaDraft(areaPanel);
   const actions = document.createElement("div");
   actions.className = "bar";
   actions.append(
     button("Aplicar filtros", () => {
+      if (!validateArea()) return;
+      if (areaOnly) {
+        copyControls(areaPanel, document);
+        drawer.close();
+        change();
+        return;
+      }
       const changed = ["rua", "num", "cep"].some(
         (key) => draft.querySelector("#draft-f-" + key).value !== $("#f-" + key).value,
       );
@@ -1056,9 +1071,18 @@ function openFilters() {
       $("#btn-reset").click();
     }),
   );
+  if (areaOnly) {
+    actions.lastElementChild.remove();
+    draft.replaceChildren(areaPanel);
+  }
   actions.firstChild.className = "primary";
   draft.prepend(actions);
   for (const el of draft.querySelectorAll("[id]")) el.id = "draft-" + el.id;
+  drawer.setAttribute("aria-label", areaOnly ? "Área do imóvel" : "Filtros avançados");
+  drawer.replaceChildren(draft);
+  drawer.showModal();
+  drawer.scrollTop = 0;
+  if (areaOnly) return;
   draft.querySelector("#draft-f-subpref").onchange = (e) => {
     const selected = new Set([...e.target.selectedOptions].map((o) => o.value));
     for (const opt of draft.querySelector("#draft-f-distrito").options) {
@@ -1071,8 +1095,6 @@ function openFilters() {
     for (const o of draft.querySelector("#draft-f-ano").options) o.selected = true;
     historyBtn.textContent = "Todos os anos selecionados";
   };
-  drawer.replaceChildren(draft);
-  drawer.showModal();
 }
 function setupYearShortcut() {
   const years = $("#f-ano");
@@ -1114,12 +1136,16 @@ function setup() {
   // Keep the modal outside the scrolling content.
   document.body.append(drawer);
   drawer.onclose = () => drawer.replaceChildren();
-  $("#more").onclick = openFilters;
+  $("#more").onclick = () => openFilters();
   for (const key of ["segmento", "periodo"]) {
     const control = $("#f-" + key);
     $("#quick").append(control.closest("label"));
     control.onchange = () => change();
   }
+  const areaButton = button("Área (m²) ▾", () => openFilters(true));
+  areaButton.id = "quick-area";
+  areaButton.setAttribute("aria-haspopup", "dialog");
+  $("#f-segmento").closest("label").after(areaButton);
   setupYearShortcut();
   const ipca = $("#f-ipca");
   $("#quick").append(ipca.closest("label"));
@@ -1271,6 +1297,9 @@ function layout() {
 }
 function chips() {
   syncYearShortcut();
+  const selected = [...$("#f-area").selectedOptions];
+  const custom = $("#f-amin").value || $("#f-amax").value;
+  $("#quick-area").textContent = (selected.length ? `Área (${selected.length})` : custom ? "Área ✓" : "Área (m²)") + " ▾";
   const box = $("#chips");
   box.replaceChildren();
   const ps = new URLSearchParams(location.search);
@@ -1285,6 +1314,15 @@ function chips() {
     if (!ps.has(key) || ["mapa", "top"].includes(key)) continue;
     const el = $("#" + id);
     const name = el.closest("label").firstChild.textContent.trim() || el.closest("label").textContent.trim();
+    if (key === "area") {
+      for (const option of selected) {
+        box.append(button(option.textContent + " ×", () => {
+          option.selected = false;
+          change();
+        }));
+      }
+      continue;
+    }
     const display =
       el.type === "checkbox"
         ? el.checked

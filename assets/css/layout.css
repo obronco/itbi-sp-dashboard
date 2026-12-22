@@ -205,6 +205,32 @@ dialog {
 dialog::backdrop {
   background: #172b3666;
 }
+#quick-area {
+  white-space: nowrap;
+  font-size: 14px;
+  padding: 4px 8px;
+}
+.area-panel {
+  display: grid;
+  gap: 10px;
+}
+.area-panel :is(h3, h4, p) {
+  margin: 0;
+}
+.area-choices {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.filters .area-choices button[aria-pressed="false"],
+.filters .clear-area {
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+.filters .area-choices button[aria-pressed="true"]::before {
+  content: "✓ ";
+}
 dialog .filters {
   width: 100%;
   overflow: visible;
@@ -386,18 +412,28 @@ body #loading-overlay {
     font-size: 13px;
   }
   #tools {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
     gap: 4px;
     margin-top: 4px;
   }
   #search {
-    flex-basis: 100%;
+    grid-column: 1 / -1;
   }
   #quick {
-    flex: 1;
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    min-width: 0;
-    gap: 4px;
+    display: contents;
+  }
+  #quick-area {
+    grid-column: 3;
+    grid-row: 2;
+    padding: 4px;
+  }
+  #quick .ipca {
+    font-size: 12px;
+    gap: 2px;
+  }
+  #more {
+    grid-column: 3;
   }
   #quick label {
     min-width: 0;

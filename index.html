@@ -149,15 +149,19 @@
           <input id="f-vmax" type="number" placeholder="" />
         </label>
       </div>
-      <div class="row">
-        <label>Área mín (m²)
-          <input id="f-amin" type="number" placeholder="0" />
-        </label>
-        <label>Área máx (m²)
-          <input id="f-amax" type="number" placeholder="" />
-        </label>
-      </div>
-      <div class="rua-hint">Área construída do IPTU ou área privativa estimada com o fator informado.</div>
+      <section class="area-panel">
+        <h3>Área do imóvel</h3>
+        <p class="rua-hint">Escolha uma ou mais faixas. O limite superior pertence à faixa seguinte.</p>
+        <label hidden>Área<select multiple id="f-area"></select></label>
+        <div class="area-choices" role="group" aria-label="Faixas de área"></div>
+        <h4>Ou personalize os limites</h4>
+        <div class="row">
+          <label>Mínima (m²)<input id="f-amin" type="number" min="0" step="any" /></label>
+          <label>Máxima (m²)<input id="f-amax" type="number" min="0" step="any" /></label>
+        </div>
+        <p class="rua-hint">Os limites personalizados incluem os dois extremos. A área construída do IPTU pode incluir vagas e áreas comuns. Com o fator de ajuste, usamos a área privativa estimada. Para terrenos, usamos a área do terreno.</p>
+        <button type="button" class="clear-area">Limpar área</button>
+      </section>
       <label class="ipca">
         <input id="f-ipca" type="checkbox" />
         <span id="ipca-label">Corrigir pelo IPCA</span>
